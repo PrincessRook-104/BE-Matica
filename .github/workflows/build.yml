@@ -1,0 +1,42 @@
+name: Build BE-Matica
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      # The zip does not carry the preloader-android submodule, so fetch it here if it is empty.
+      - name: Fetch preloader-android SDK
+        run: |
+          if [ ! -f vendor/preloader-android/CMakeLists.txt ]; then
+            rm -rf vendor/preloader-android
+            git clone --depth 1 --recursive https://github.com/LiteLDev/preloader-android.git vendor/preloader-android
+          fi
+
+      - name: Set up Android NDK r28c
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build binutils
+
+      - name: Build
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: ./scripts/build.sh
+
+      - name: Upload levipack
+        uses: actions/upload-artifact@v4
+        with:
+          name: BE-Matica-levipack
+          path: release/BE-Matica.levipack

@@ -1,0 +1,1005 @@
+#include "blockmap.hpp"
+#include "easyplace.hpp"
+#include "help_text.hpp"
+#include "hologram.hpp"
+#include "textured.hpp"
+#include "library.hpp"
+#include "litematic.hpp"
+#include "materials_panel.hpp"
+#include "menu.hpp"
+#include "skin.hpp"
+#include "waila.hpp"
+
+#include <pl/Input.hpp>
+#include <pl/Mod.hpp>
+#include <pl/ModMenu.hpp>
+#include <pl/ModMenuConfig.hpp>
+
+#include <sys/system_properties.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace bematica {
+
+namespace fs = std::filesystem;
+namespace mm = pl::modmenu;
+
+constexpr const char *kModule = "bematica.main";
+// Its own module so the control panel can be switched on and off in the launcher.
+constexpr const char *kControlsModule = "bematica.controls";
+constexpr const char *kLookModule = "bematica.lookat";
+
+// The launcher app can always read its own folder on shared storage; Download needs "All files access".
+fs::path appStorageDir() {
+  std::string pkg;
+  std::getline(std::ifstream("/proc/self/cmdline"), pkg, '\0');
+  pkg = pkg.substr(0, pkg.find(':'));
+  return fs::path("/sdcard/Android/data") / pkg / "files";
+}
+
+std::string sizeText(const Structure &s) {
+  return std::to_string(s.size[0]) + " x " + std::to_string(s.size[1]) + " x " + std::to_string(s.size[2]);
+}
+
+class Mod {
+public:
+  static Mod &instance() {
+    static Mod mod;
+    return mod;
+  }
+
+  bool load(pl::mod::ModContext &ctx) {
+    ctx.logger().info("BE-Matica {} loaded (built {} {})", ctx.info().version, __DATE__, __TIME__);
+    return true;
+  }
+
+  bool enable(pl::mod::ModContext &ctx) {
+    ctx_ = &ctx;
+    structuresDir_ = appStorageDir() / "BE-Matica" / "structures";
+    std::error_code ec;
+    fs::create_directories(structuresDir_, ec);
+
+    bool ok = mm::ModuleBuilder(kModule, "BE-Matica")
+                  .description("構造物を読み込んで、必要なブロックを確認できます。")
+                  .modId(ctx.id())
+                  .defaultEnabled(true)
+                  .hideInHudEditor(false)
+                  .onToggle([this](std::string_view, bool on) {
+                    std::lock_guard lock(mu_);
+                    enabled_ = on;
+                    hologram::setVisible(enabled_ && hologramOn_);
+                    applyLookLocked();
+                    syncPanelLocked();
+                  })
+                  .onConfigChanged([this](std::string_view, std::string_view key, std::string_view value) {
+                    onSetting(key, value);
+                  })
+                  .registerModule();
+    if (!ok) ctx.logger().warn("BE-Matica: menu registration failed");
+    ok = mm::ModuleBuilder(kControlsModule, "BE-Matica 操作パネル")
+             .description("移動・回転・層の操作とブロック一覧をまとめた、画面上のパネルです。")
+             .modId(ctx.id())
+             .defaultEnabled(true)
+             .hideInHudEditor(false)
+             .onToggle([this](std::string_view, bool on) {
+               std::lock_guard lock(mu_);
+               controls_ = on;
+               syncPanelLocked();
+             })
+             .registerModule();
+    if (!ok) ctx.logger().warn("BE-Matica: controls module registration failed");
+    ok = mm::ModuleBuilder(kLookModule, "BE-Matica 注目ブロック")
+             .description("照準の先にあるブロックの名前を表示するカードです。")
+             .modId(ctx.id())
+             .defaultEnabled(true)
+             .hideInHudEditor(true)
+             .registerModule();
+    if (!ok) ctx.logger().warn("BE-Matica: look-at module registration failed");
+    waila_.init(kLookModule);
+    panel_.init(kControlsModule, ctx.id(), [this](std::string_view key, std::string_view value) { onSetting(key, value); });
+    hologram::setProgressListener([this](size_t built, size_t total) {
+      panel_.setProgress(built, total);
+      std::lock_guard lock(mu_);
+      autoLockLocked(built, total);
+    });
+    const auto surface = mm::getHudSurfaceSize();
+    ctx.logger().info("BE-Matica: HUD surface {}x{}", surface.width, surface.height);
+
+    loadSettings();
+    hologram::setOpacity(opacity_ / 100.0f);
+    hologram::setOutlines(outlinesOn_);
+    hologram::setFill(fillOn_);
+    hologram::setVisible(hologramOn_);
+    textured::setCacheDir(structuresDir_.parent_path() / "texture_cache");
+    textured::setEnabled(texturedOn_);
+    skin::setEnabled(mcStyleOn_);
+    applyLookLocked();
+    easyplace::setEnabled(easyPlaceOn_);
+    hologram::setOriginListener([this](std::array<int, 3> origin) {
+      std::lock_guard lock(mu_);
+      origin_ = origin, haveOrigin_ = true;
+      saveSettingsLocked();
+      // Keeps the Location fields current, except right after one was typed (that would reset the field).
+      if (!originTyped_) publishLocked();
+      originTyped_ = false;
+    });
+    {
+      // The structure comes back where it was left, with the same rotation, mirror and layer view.
+      std::lock_guard lock(mu_);
+      if (rememberOn_ && !savedName_.empty() && haveOrigin_) {
+        const auto origin = origin_;
+        loadLocked(savedName_, &savedView_, &origin);
+      }
+    }
+    easyplace::setAirPlace(airPlaceOn_);
+    easyplace::setAutoSelect(autoSelectOn_);
+    easyplace::setPrinter(printerOn_);
+    easyplace::setAutoPlace(autoPlaceOn_);
+    easyplace::setAutoPlaceRate(autoPlaceCps_);
+    easyplace::setPrinterOnServers(printerServersOn_);
+    {
+      std::lock_guard lock(mu_);
+      syncPanelLocked();
+    }
+    easyplace::installAsync(
+        ctx.logger(), [this](const std::string &text) { panel_.toast(text); },
+        [this] {
+          // Runs on the game thread right after a placement; the settings page is updated from here too.
+          std::lock_guard lock(mu_);
+          if (loadedName_.empty() || view_.layers != View::Layers::Single) return;
+          if (view_.layer + 1 >= loaded_.size[1]) {
+            panel_.toast("Structure complete!");
+            return;
+          }
+          ++view_.layer;
+          hologram::setView(view_);
+          saveSettingsLocked();
+          panel_.toast("Layer " + std::to_string(view_.layer) + " done, now layer " + std::to_string(view_.layer + 1));
+          publishLocked();
+        },
+        [this](bool ok, const std::string &error) {
+          std::lock_guard lock(mu_);
+          easyPlaceOk_ = ok;
+          if (!ok) {
+            status_ = "イージープレースを使えません: " + error;
+            ctx_->logger().warn("BE-Matica: {}", status_);
+          }
+          publishLocked();
+        });
+    hologram::installAsync(ctx.logger(), [this](bool ok, const std::string &error) {
+      std::lock_guard lock(mu_);
+      hologramOk_ = ok;
+      if (!ok) {
+        status_ = "ホログラムを使えません: " + error;
+        ctx_->logger().warn("BE-Matica: {}", status_);
+      }
+      publishLocked();
+    });
+
+    std::lock_guard lock(mu_);
+    scanLocked();
+    publishLocked();
+    ctx.logger().info("BE-Matica enabled, structures folder: {}", structuresDir_.string());
+    return true;
+  }
+
+  bool disable(pl::mod::ModContext &ctx) {
+    stopRepublish();
+    hologram::setProgressListener(nullptr);
+    hologram::setOriginListener(nullptr);
+    hologram::setLookListener(nullptr);
+    waila_.update({});
+    panel_.shutdown();
+    hologram::uninstall();
+    easyplace::uninstall();
+    mm::clearConfigSchema(kModule);
+    mm::unregisterModule(kModule);
+    mm::unregisterModule(kControlsModule);
+    mm::unregisterModule(kLookModule);
+    ctx.logger().info("BE-Matica disabled");
+    return true;
+  }
+
+private:
+  // Rebuilds the settings page 600 ms after the last change, on a worker thread (a slider being dragged sends many).
+  void scheduleRepublish() {
+    std::lock_guard g(repubMu_);
+    if (repubStop_) return;
+    repubDue_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    repubPending_ = true;
+    if (!repubThread_.joinable()) repubThread_ = std::thread([this] { repubLoop(); });
+    repubCv_.notify_one();
+  }
+  void repubLoop() {
+    std::unique_lock g(repubMu_);
+    while (!repubStop_) {
+      if (!repubPending_) {
+        repubCv_.wait(g);
+        continue;
+      }
+      if (repubCv_.wait_until(g, repubDue_) != std::cv_status::timeout || !repubPending_ || repubStop_) continue;
+      if (std::chrono::steady_clock::now() < repubDue_) continue;
+      repubPending_ = false;
+      g.unlock();
+      {
+        std::lock_guard lock(mu_);
+        publishLocked();
+      }
+      g.lock();
+    }
+  }
+  void stopRepublish() {
+    {
+      std::lock_guard g(repubMu_);
+      repubStop_ = true;
+    }
+    repubCv_.notify_all();
+    if (repubThread_.joinable()) repubThread_.join();
+    std::lock_guard g(repubMu_);
+    repubStop_ = false, repubPending_ = false;
+  }
+
+  void onSetting(std::string_view key, std::string_view value) {
+    if (key == "import") return importFile();
+    std::lock_guard lock(mu_);
+    if (publishing_) return;  // the launcher echoing values from the page we are setting
+    // Many settings return early without rebuilding the page, so the launcher kept showing their old values when the menu
+    // was opened again. Whatever happens below, the page is rebuilt once the changes stop (the typed Location fields are
+    // left alone: rebuilding would reset the field being typed in).
+    struct Republish {
+      Mod *mod;
+      bool on;
+      ~Republish() {
+        if (!on) return;
+        mod->pushMenuLocked();  // BE-Matica's own menu follows at once; the launcher's page after a short pause
+        mod->scheduleRepublish();
+      }
+    } republish{this, key != "origin_x" && key != "origin_y" && key != "origin_z"};
+    if (onSubstituteLocked(key, value)) return;
+    if (key == "file") {
+      // The launcher can send the chosen file again on its own; reloading would drop substitutions.
+      if (value == loadedName_) return;
+      loadLocked(std::string(value));
+    } else if (key == "refresh") {
+      scanLocked();
+      status_ = files_.empty() ? "構造物がまだありません" : std::to_string(files_.size()) + " 件の構造物が見つかりました";
+    } else if (key == "mcstyle") {
+      mcStyleOn_ = value == "true" || value == "1";
+      skin::setEnabled(mcStyleOn_);
+      panel_.restyle();
+      saveSettingsLocked();
+      return;
+    } else if (key == "textured") {
+      texturedOn_ = value == "true" || value == "1";
+      textured::setEnabled(texturedOn_);
+      saveSettingsLocked();
+    } else if (key == "hologram") {
+      hologramOn_ = value == "true" || value == "1";
+      hologram::setVisible(enabled_ && hologramOn_);
+      saveSettingsLocked();
+    } else if (key == "easyplace") {
+      easyPlaceOn_ = value == "true" || value == "1";
+      easyplace::setEnabled(easyPlaceOn_);
+      saveSettingsLocked();
+      syncLayerLocked();
+      return;
+    } else if (key == "printer") {
+      printerOn_ = value == "true" || value == "1";
+      easyplace::setPrinter(printerOn_);
+      saveSettingsLocked();
+      return;
+    } else if (key == "autoplace") {
+      autoPlaceOn_ = value == "true" || value == "1";
+      easyplace::setAutoPlace(autoPlaceOn_);
+      saveSettingsLocked();
+      return;
+    } else if (key == "autoplace_cps") {
+      autoPlaceCps_ = std::clamp(std::atoi(std::string(value).c_str()), 1, 100);
+      easyplace::setAutoPlaceRate(autoPlaceCps_);
+      saveSettingsLocked();
+      return;  // no page change needed while the slider is dragged
+    } else if (key == "printer_servers") {
+      printerServersOn_ = value == "true" || value == "1";
+      easyplace::setPrinterOnServers(printerServersOn_);
+      saveSettingsLocked();
+      return;
+    } else if (key == "paste") {
+      if (loadedName_.empty()) return panel_.toast("Load a structure first");
+      if (!easyplace::inLocalWorld()) return panel_.toast("Paste works in singleplayer or your own world only");
+      easyplace::paste();
+      return;
+    } else if (key == "autoselect") {
+      autoSelectOn_ = value == "true" || value == "1";
+      easyplace::setAutoSelect(autoSelectOn_);
+      saveSettingsLocked();
+      return;
+    } else if (key == "airplace") {
+      airPlaceOn_ = value == "true" || value == "1";
+      easyplace::setAirPlace(airPlaceOn_);
+      saveSettingsLocked();
+      return;
+    } else if (key == "lock") {
+      locked_ = value == "true" || value == "1";
+      saveSettingsLocked();
+      panel_.toast(locked_ ? "Placement locked" : "Placement unlocked");
+    } else if (key == "autolock" || key == "remember") {
+      (key == "autolock" ? autoLockOn_ : rememberOn_) = value == "true" || value == "1";
+      saveSettingsLocked();
+    } else if (key == "autolock_pct") {
+      autoLockPct_ = std::clamp(std::atoi(std::string(value).c_str()), 1, 100);
+      saveSettingsLocked();
+      return;  // no page change needed while the slider is dragged
+    } else if (key == "origin_x" || key == "origin_y" || key == "origin_z") {
+      // Typed coordinates apply once they are a whole number; half-typed text ("-") is ignored.
+      const std::string text(value);
+      char *end = nullptr;
+      const long v = std::strtol(text.c_str(), &end, 10);
+      if (text.empty() || *end || locked_) {
+        if (locked_) panel_.toast("Placement is locked");
+        return;
+      }
+      origin_[key.back() - 'x'] = static_cast<int>(v);
+      originTyped_ = true;
+      hologram::setOrigin(origin_);
+      return;
+    } else if (key == "move") {
+      if (locked_) return panel_.toast("Placement is locked");
+      hologram::moveToPlayer();
+      status_ = "ホログラムを自分の位置へ移動しました";
+    } else if (onPlacementLocked(key, value)) {
+      return;  // hologram-only change; the page stays as it is
+    } else if (key == "lookat") {
+      lookOn_ = value == "true" || value == "1";
+      applyLookLocked();
+      saveSettingsLocked();
+    } else if (key == "helplang") {
+      helpLang_ = value == "en" || value == "es" || value == "pt" || value == "ja" ? std::string(value) : "auto";
+      saveSettingsLocked();
+    } else if (key == "outlines" || key == "fill") {
+      const bool on = value == "true" || value == "1";
+      (key == "outlines" ? outlinesOn_ : fillOn_) = on;
+      hologram::setOutlines(outlinesOn_);
+      hologram::setFill(fillOn_);
+      saveSettingsLocked();
+    } else if (key == "opacity") {
+      opacity_ = std::clamp(std::atoi(std::string(value).c_str()), 10, 100);
+      hologram::setOpacity(opacity_ / 100.0f);
+      saveSettingsLocked();
+      return;  // no page change needed while the slider is dragged
+    } else {
+      return;
+    }
+    publishLocked();
+  }
+
+  // Nudge, rotate, mirror and layer controls. Returns false if `key` isn't one of them.
+  bool onPlacementLocked(std::string_view key, std::string_view value) {
+    static constexpr struct {
+      const char *key;
+      int dx, dy, dz;
+    } kNudges[] = {{"up", 0, 1, 0}, {"down", 0, -1, 0}};
+    // The D-pad follows the player's view: x is to the right, z is forward.
+    static constexpr struct {
+      const char *key;
+      int right, forward;
+    } kViewNudges[] = {{"forward", 0, 1}, {"back", 0, -1}, {"left", -1, 0}, {"right", 1, 0}};
+    const bool moves = key == "rotate" || key == "mirror" ||
+                       std::any_of(std::begin(kNudges), std::end(kNudges), [&](const auto &n) { return key == n.key; }) ||
+                       std::any_of(std::begin(kViewNudges), std::end(kViewNudges), [&](const auto &n) { return key == n.key; });
+    if (moves && locked_) {
+      panel_.toast("Placement is locked");
+      return true;
+    }
+    for (const auto &n : kNudges)
+      if (key == n.key) {
+        hologram::nudge(n.dx, n.dy, n.dz);
+        return true;
+      }
+    for (const auto &n : kViewNudges)
+      if (key == n.key) {
+        hologram::nudgeView(n.forward, n.right);
+        return true;
+      }
+    const int maxLayer = loadedName_.empty() ? 0 : loaded_.size[1] - 1;
+    if (key == "rotate") {
+      view_.rotation = (view_.rotation + 1) % 4;
+    } else if (key == "mirror") {
+      view_.mirror = !view_.mirror;
+    } else if (key == "layers") {
+      view_.layers = value == "single" ? View::Layers::Single
+                     : value == "upto" ? View::Layers::UpTo
+                                       : View::Layers::All;
+    } else if (key == "layer") {
+      view_.layer = std::clamp(std::atoi(std::string(value).c_str()) - 1, 0, maxLayer);
+    } else if (key == "layer_up" || key == "layer_down") {
+      view_.layer = std::clamp(view_.layer + (key == "layer_up" ? 1 : -1), 0, maxLayer);
+      if (view_.layers == View::Layers::All) view_.layers = View::Layers::Single;
+      hologram::setView(view_);
+      saveSettingsLocked();
+      publishLocked();  // keeps the layer slider in step with the buttons
+      return true;
+    } else {
+      return false;
+    }
+    hologram::setView(view_);
+    saveSettingsLocked();
+    syncLayerLocked();
+    return true;
+  }
+
+  // Locks placement once the build passes the auto-lock percentage. Only on the way up past it, so a structure
+  // that comes back already past it, or one unlocked by hand, stays as the user left it.
+  void autoLockLocked(size_t built, size_t total) {
+    if (total == 0) return;
+    const int pct = static_cast<int>(built * 100 / total), last = lastPct_;
+    lastPct_ = pct;
+    if (!autoLockOn_ || locked_ || last < 0 || last >= autoLockPct_ || pct < autoLockPct_) return;
+    locked_ = true;
+    saveSettingsLocked();
+    panel_.toast("Placement locked at " + std::to_string(pct) + "% built");
+    publishLocked();
+  }
+
+  void addSettingsNodesLocked(mm::ConfigSchemaBuilder &schema) {
+    using N = mm::ConfigNodeV2;
+    using T = mm::ConfigControlTypeV2;
+    auto flag = [](bool on) { return on ? "true" : "false"; };
+    schema.node(N{.id = "lock", .key = "lock", .category = "settings", .title = "配置をロック",
+                  .description = "構造物の移動・回転・反転をできなくします。パネルの鍵アイコンと連動します。",
+                  .section = "配置", .type = T::Toggle, .defaultValue = "false", .currentValue = flag(locked_),
+                  .hasCurrentValue = true});
+    schema.node(N{.id = "autolock", .key = "autolock", .category = "settings", .title = "自動ロック",
+                  .description = "構造物がこの割合まで完成したら、配置を自動でロックします。",
+                  .section = "配置", .type = T::Toggle, .defaultValue = "true",
+                  .currentValue = flag(autoLockOn_), .hasCurrentValue = true});
+    schema.node(N{.id = "autolock_pct", .key = "autolock_pct", .category = "settings", .title = "自動ロックする完成度",
+                  .section = "配置", .type = T::SliderInt, .defaultValue = "10",
+                  .currentValue = std::to_string(autoLockPct_), .hasCurrentValue = true, .minValue = "1",
+                  .maxValue = "100", .step = "1", .unit = "%",
+                  .visibleWhen = {{.key = "autolock", .op = mm::ConfigConditionOpV2::Truthy}}});
+    schema.node(N{.id = "remember", .key = "remember", .category = "settings", .title = "配置を記憶",
+                  .description = "ゲームの再起動やワールドへの入り直しのときに、構造物を前回の位置へ戻します。",
+                  .section = "配置", .type = T::Toggle, .defaultValue = "true",
+                  .currentValue = flag(rememberOn_), .hasCurrentValue = true});
+    schema.node(N{.id = "lookat", .key = "lookat", .category = "settings", .title = "注目ブロック情報",
+                  .description = "照準の先にあるブロックの名前と、そこに構造物が求めるブロックを表示します。",
+                  .type = T::Toggle, .defaultValue = "true", .currentValue = flag(lookOn_), .hasCurrentValue = true});
+    if (loadedName_.empty()) return;
+    static constexpr const char *kAxes[][2] = {{"origin_x", "X"}, {"origin_y", "Y"}, {"origin_z", "Z"}};
+    for (int k = 0; k < 3; ++k)
+      schema.node(N{.id = kAxes[k][0], .key = kAxes[k][0], .category = "settings", .title = kAxes[k][1],
+                    .description = k == 0 ? "構造物の角のワールド座標です。数値を入力すると、その位置へ移動します。"
+                                          : "",
+                    .section = "座標", .type = T::Text, .currentValue = std::to_string(origin_[k]),
+                    .hasCurrentValue = true, .placeholder = "0", .maxLength = 9, .disabled = locked_});
+  }
+
+  // Android keeps the user's language in a system property; the first two letters pick the help language.
+  static help::Lang deviceLang() {
+    char locale[PROP_VALUE_MAX] = "";
+    if (!__system_property_get("persist.sys.locale", locale)) __system_property_get("ro.product.locale", locale);
+    return help::langForLocale(locale);
+  }
+
+  // The Help tab: a language picker, then one Info row per topic.
+  void addHelpNodes(mm::ConfigSchemaBuilder &schema) const {
+    using N = mm::ConfigNodeV2;
+    const help::Lang lang = helpLang_ == "en"   ? help::Lang::English
+                            : helpLang_ == "es" ? help::Lang::Spanish
+                            : helpLang_ == "pt" ? help::Lang::Portuguese
+                            : helpLang_ == "ja" ? help::Lang::Japanese
+                                                : deviceLang();
+    N pick{.id = "helplang", .key = "helplang", .category = "help", .title = help::languageLabel(lang),
+           .type = mm::ConfigControlTypeV2::Choice, .choiceStyle = mm::ConfigChoiceStyleV2::Dropdown,
+           .defaultValue = "auto", .currentValue = helpLang_, .hasCurrentValue = true};
+    pick.options = {{.value = "auto", .label = "自動"},
+                    {.value = "en", .label = "English"},
+                    {.value = "es", .label = "Espa\u00F1ol"},
+                    {.value = "pt", .label = "Portugu\u00EAs"},
+                    {.value = "ja", .label = "日本語"}};
+    schema.node(std::move(pick));
+    const auto topics = help::topics(lang);
+    for (size_t k = 0; k < topics.size(); ++k)
+      schema.node(N{.id = "help" + std::to_string(k), .category = "help", .title = topics[k].title,
+                    .description = topics[k].text, .type = mm::ConfigControlTypeV2::Info});
+  }
+
+  void syncLayerLocked() {
+    panel_.setLayer(view_.layer, loadedName_.empty() ? 0 : loaded_.size[1], view_.layers != View::Layers::All);
+    panel_.setState(hologramOn_, easyPlaceOn_, view_.mirror, locked_);
+  }
+
+  // Converts a Java Litematica schematic and keeps it as <name>.mcstructure next to the others.
+  void importLitematicLocked(const std::string &path, const std::string &name) {
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    Structure s;
+    LitematicInfo info;
+    std::string error;
+    if (!loadLitematic(data, s, info, error)) {
+      status_ = "変換できませんでした: " + error;
+      return;
+    }
+    const std::string outName = fs::path(name).stem().string() + ".mcstructure";
+    {
+      const auto bytes = saveMcstructure(s);
+      std::ofstream out(structuresDir_ / outName, std::ios::binary);
+      if (!out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        status_ = "変換したファイルを保存できませんでした";
+        return;
+      }
+    }
+    scanLocked();
+    // Show the structure already in memory rather than reading back the file just written.
+    showLocked(outName, std::move(s));
+    status_ = name + " を " + outName + " に変換しました";
+    if (!info.unknownBlocks.empty())
+      status_ += "(統合版に対応するブロックがない Java版ブロック " + std::to_string(info.unknownBlocks.size()) + " 種類は除外しました)";
+  }
+
+  void importFile() {
+    bool started = pl::input::openDocument("*/*", [this](const pl::input::DocumentResult &r) {
+      std::lock_guard lock(mu_);
+      if (!r.success) {
+        if (!r.error.empty()) status_ = "読み込みに失敗しました: " + r.error;
+      } else {
+        // Only the name is kept, so a crafted display name can't write outside the folder.
+        std::string name = fs::path(r.displayName.empty() ? r.path : r.displayName).filename().string();
+        Structure probe;
+        std::string error;
+        if (fs::path(name).extension() == ".litematic") {
+          importLitematicLocked(r.path, name);
+        } else if (fs::path(name).extension() != ".mcstructure") {
+          status_ = ".mcstructure または .litematic ファイルを選んでください";
+        } else if (!loadStructureFile(r.path, probe, error)) {
+          status_ = "有効な構造物ではありません: " + error;
+        } else {
+          std::error_code ec;
+          fs::copy_file(r.path, structuresDir_ / name, fs::copy_options::overwrite_existing, ec);
+          if (ec) {
+            status_ = "ファイルを保存できませんでした: " + ec.message();
+          } else {
+            scanLocked();
+            loadLocked(name);
+          }
+        }
+      }
+      if (!status_.empty()) ctx_->logger().info("BE-Matica import: {}", status_);
+      publishLocked();
+    });
+    if (!started) {
+      std::lock_guard lock(mu_);
+      status_ = "ファイル選択を開けません";
+      publishLocked();
+    }
+  }
+
+  void scanLocked() {
+    files_.clear();
+    for (const auto &p : findStructures({structuresDir_})) files_.push_back(p.filename().string());
+  }
+
+  // `view` and `origin` restore a saved placement; without them the structure appears at the player, or at the
+  // current spot while placement is locked.
+  void loadLocked(const std::string &name, const View *view = nullptr, const std::array<int, 3> *origin = nullptr) {
+    Structure s;
+    std::string error;
+    if (!loadStructureFile(structuresDir_ / fs::path(name).filename(), s, error)) {
+      status_ = name + " を読み込めませんでした: " + error;
+      ctx_->logger().warn("BE-Matica: {}", status_);
+      return;
+    }
+    showLocked(name, std::move(s), view, origin);
+  }
+
+  void showLocked(const std::string &name, Structure &&s, const View *view = nullptr,
+                  const std::array<int, 3> *origin = nullptr) {
+    original_ = std::move(s);
+    unpowerBlocks(original_);
+    loadedName_ = name;
+    // Substitutions belong to one placement: only a restored placement (`view` given) keeps them.
+    if (!view) subs_.clear();
+    originalNames_.clear();
+    for (const auto &m : countMaterials(original_)) originalNames_.push_back(m.name);
+    applySubsLocked();
+    status_ = name + " を読み込みました";
+    panel_.setContent(name.substr(0, name.rfind('.')), materials_);
+    view_ = view ? *view : View{};
+    lastPct_ = -1;
+    hologram::setView(view_);
+    const bool keep = origin || (locked_ && haveOrigin_);
+    hologram::show(std::make_shared<const Structure>(loaded_), !keep);
+    if (keep) hologram::setOrigin(origin ? *origin : origin_);
+    saveSettingsLocked();
+    syncLayerLocked();
+    ctx_->logger().info("BE-Matica: loaded {} ({})", name, sizeText(loaded_));
+  }
+
+  // loaded_ = the structure as read, with every substitution applied in order (so a -> b then b -> c makes both c).
+  void applySubsLocked() {
+    loaded_ = original_;
+    const auto &blocks = BlockMap::bedrockBlocks();
+    for (const auto &[from, to] : subs_) {
+      auto it = std::find_if(blocks.begin(), blocks.end(), [&](const BlockState &b) { return b.name == "minecraft:" + to; });
+      // A held item missing from the table (a newer block) is used with no states.
+      substituteBlock(loaded_, from,
+                      it != blocks.end() ? *it
+                                         : BlockState{"minecraft:" + to, nbt::makeCompound(),
+                                                      blocks.empty() ? 0 : blocks.front().version});
+    }
+    materials_ = countMaterials(loaded_);
+    for (auto &m : materials_) m.was = wasLocked(m.name);
+  }
+
+  // Shows the substituted structure in place: same origin and view, Easy Place and progress follow it.
+  void resubLocked() {
+    applySubsLocked();
+    panel_.setContent(loadedName_.substr(0, loadedName_.rfind('.')), materials_);
+    lastPct_ = -1;
+    hologram::show(std::make_shared<const Structure>(loaded_), false);
+    saveSettingsLocked();
+    publishLocked();
+  }
+
+  void addSubLocked(const std::string &from, std::string to) {
+    if (to.rfind("minecraft:", 0) == 0) to.erase(0, 10);
+    if (to.empty() || to == from) return;
+    subs_.emplace_back(from, to);
+    resubLocked();
+    size_t now = 0;
+    for (const auto &m : materials_)
+      if (m.name == to) now = m.count;
+    ctx_->logger().info("BE-Matica: substitute {} -> {} ({} {} now)", from, to, now, to);
+    panel_.toast(from + " \u2192 " + to);
+  }
+
+  // The original blocks that now show as `name`, e.g. "smooth_stone" for a cobblestone that replaced it.
+  std::string wasLocked(const std::string &name) const {
+    std::string was;
+    for (const auto &orig : originalNames_) {
+      std::string now = orig;
+      for (const auto &[from, to] : subs_)
+        if (now == from) now = to;
+      if (now == name && orig != name) was += (was.empty() ? "" : ", ") + orig;
+    }
+    return was;
+  }
+
+  // The panel's Substitute view. Returns false if `key` isn't one of its keys.
+  bool onSubstituteLocked(std::string_view key, std::string_view value) {
+    if (key == "substitute") {
+      const size_t gt = value.find('>');
+      if (gt != std::string_view::npos) addSubLocked(std::string(value.substr(0, gt)), std::string(value.substr(gt + 1)));
+    } else if (key == "sub_held") {
+      if (!easyPlaceOk_) {
+        panel_.toast("Use held block needs Easy Place's hooks, which did not load");
+        return true;
+      }
+      panel_.toast("Tap any block while holding the replacement");
+      easyplace::captureHeldOnce([this, from = std::string(value)](const std::string &item) {
+        std::lock_guard lock(mu_);
+        ctx_->logger().info("BE-Matica: held block for {}: '{}'", from, item);
+        if (item.empty()) return panel_.toast("Your hand was empty: nothing substituted");
+        addSubLocked(from, item);
+      });
+    } else if (key == "sub_undo") {
+      for (auto it = subs_.rbegin(); it != subs_.rend(); ++it)
+        if (it->second == value) {
+          ctx_->logger().info("BE-Matica: undo substitute {} -> {}", it->first, it->second);
+          subs_.erase(std::next(it).base());
+          break;
+        }
+      resubLocked();
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  // Rebuilds the settings page (the file list and material list change at runtime) and the overlay.
+  void publishLocked() {
+    syncLayerLocked();
+    using N = mm::ConfigNodeV2;
+    using T = mm::ConfigControlTypeV2;
+    mm::ConfigSchemaBuilder schema;
+    schema.category("main", "BE-Matica").defaultCategory("main");
+    if (hologramOk_ && easyPlaceOk_) schema.category("easyplace", "イージープレース");
+    if (!loadedName_.empty()) {
+      if (hologramOk_) schema.category("place", "位置と層");
+      schema.category("materials", "必要ブロック");
+    }
+    schema.category("settings", "設定");
+    schema.category("help", "ヘルプ");
+
+    schema.node(N{.id = "import", .key = "import", .category = "main", .title = "構造物を読み込む",
+                  .description = "スマホから .mcstructure ファイル、または変換して使う Java版の .litematic を選びます。", .type = T::Button});
+
+    N file{.id = "file", .key = "file", .category = "main", .title = "構造物", .type = T::Choice,
+           .choiceStyle = mm::ConfigChoiceStyleV2::Dropdown, .currentValue = loadedName_, .hasCurrentValue = true};
+    for (const auto &f : files_) file.options.push_back({.value = f, .label = f});
+    if (files_.empty()) file.description = "まず構造物を読み込んでください。";
+    schema.node(std::move(file));
+
+    schema.node(N{.id = "mcstyle", .key = "mcstyle", .category = "main", .title = "マイクラ風パネル",
+                  .description = "オン: ゲームと同じフォント・ボタン・灰色の枠でパネルを表示します。オフ: シンプルな暗いパネルになります。",
+                  .type = T::Toggle, .defaultValue = "true", .currentValue = mcStyleOn_ ? "true" : "false",
+                  .hasCurrentValue = true});
+    if (hologramOk_) {
+      schema.node(N{.id = "hologram", .key = "hologram", .category = "main", .title = "ホログラムを表示",
+                    .type = T::Toggle, .defaultValue = "true", .currentValue = hologramOn_ ? "true" : "false",
+                    .hasCurrentValue = true});
+      schema.node(N{.id = "textured", .key = "textured", .category = "main", .title = "本物のブロックテクスチャ(実験的)",
+                    .description = "ゴーストブロック(96ブロック先まで)を、ゲーム本来のモデルとテクスチャで描きます。"
+                                   "表示がおかしいときはオフにしてください。",
+                    .type = T::Toggle, .defaultValue = "false", .currentValue = texturedOn_ ? "true" : "false",
+                    .hasCurrentValue = true});
+      if (easyPlaceOk_) {
+        schema.node(N{.id = "easyplace", .key = "easyplace", .category = "easyplace", .title = "イージープレース",
+                      .description = "ゴーストブロックのある場所をタップすると、そこに設置します。"
+                                     "正しいブロックだけが置かれるので、手に持っておいてください。",
+                      .type = T::Toggle, .defaultValue = "false", .currentValue = easyPlaceOn_ ? "true" : "false",
+                      .hasCurrentValue = true});
+        schema.node(N{.id = "airplace", .key = "airplace", .category = "easyplace", .title = "空中設置",
+                      .description = "隣に何もない場所でも、ゴーストブロックを空中に設置します。",
+                      .type = T::Toggle, .defaultValue = "true", .currentValue = airPlaceOn_ ? "true" : "false",
+                      .hasCurrentValue = true});
+        schema.node(N{.id = "autoselect", .key = "autoselect", .category = "easyplace", .title = "ブロック自動選択",
+                      .description = "ゴーストブロックに必要なブロックを選択するか、空いているホットバーに取り出します。",
+                      .type = T::Toggle, .defaultValue = "true", .currentValue = autoSelectOn_ ? "true" : "false",
+                      .hasCurrentValue = true});
+        schema.node(N{.id = "printer", .key = "printer", .category = "easyplace", .title = "プリンター",
+                      .description = "設置ボタンを押し続けると、リーチ内の近いゴーストブロックから、手持ちやホットバーの"
+                                     "ブロックで順に埋めます。狙った場所は関係ありません。シングルプレイと自分のワールドのみ。",
+                      .type = T::Toggle, .defaultValue = "false", .currentValue = printerOn_ ? "true" : "false",
+                      .hasCurrentValue = true});
+        schema.node(N{.id = "autoplace", .key = "autoplace", .category = "easyplace", .title = "オートプレース",
+                      .description = "タップ不要で、表示中の層のリーチ内にあるゴーストブロックを、手持ちやホットバーの"
+                                     "ブロックで自動的に設置します。ワールドに入ったら、設置ボタンを一度タップすると始まります。"
+                                     "条件はプリンターと同じで、シングルプレイと自分のワールドのみ。",
+                      .type = T::Toggle, .defaultValue = "false", .currentValue = autoPlaceOn_ ? "true" : "false",
+                      .hasCurrentValue = true});
+        schema.node(N{.id = "autoplace_cps", .key = "autoplace_cps", .category = "easyplace", .title = "オートプレース速度",
+                      .description = "1秒あたりに設置するブロック数です(1〜100)。上げすぎると、ゲームが重くなったり設置に失敗したりすることがあります。",
+                      .type = T::SliderInt, .defaultValue = "10", .currentValue = std::to_string(autoPlaceCps_),
+                      .hasCurrentValue = true, .minValue = "1", .maxValue = "100", .step = "1", .unit = " cps",
+                      .visibleWhen = {{.key = "autoplace", .op = mm::ConfigConditionOpV2::Truthy}}});
+        schema.node(N{.id = "printer_servers", .key = "printer_servers", .category = "easyplace",
+                      .title = "サーバーでも使う",
+                      .description = "プリンターとオートプレースをサーバーでも動かします。不正対策のないサーバーで、"
+                                     "使用が許可されている場合だけにしてください。不正対策のあるサーバーではキックやBANの対象になることがあります。",
+                      .type = T::Toggle, .defaultValue = "false", .currentValue = printerServersOn_ ? "true" : "false",
+                      .hasCurrentValue = true});
+        schema.node(N{.id = "paste", .key = "paste", .category = "easyplace", .title = "構造物を貼り付け",
+                      .description = "クリエイティブのシングルプレイ、または自分のワールド用です。ホログラムのブロックを"
+                                     "すべて一度にワールドへ設置します。元に戻せません。",
+                      .type = T::Button});
+        schema.node(N{.id = "easyplace_help", .category = "easyplace", .title = "使い方",
+                      .description = "ゴーストブロック、またはその向こうの地面を狙ってタップすると設置します。"
+                                     "ホログラムの外でのタップは、通常どおりブロックを置きます。\n"
+                                     "違うブロックを持っていると、持つべきブロックが表示されます。\n"
+                                     "「位置と層」で「1層だけ」を選んでいると、1層が完成するたびに次の層へ自動で進みます。",
+                      .type = T::Info});
+      }
+      schema.node(N{.id = "move", .key = "move", .category = "main", .title = "ホログラムを自分の位置へ",
+                    .description = "構造物の角を、いま立っている場所に合わせます。", .type = T::Button});
+      schema.node(N{.id = "opacity", .key = "opacity", .category = "main", .title = "ホログラムの不透明度",
+                    .type = T::SliderInt, .defaultValue = "45", .currentValue = std::to_string(opacity_),
+                    .hasCurrentValue = true, .minValue = "10", .maxValue = "100", .step = "5", .unit = "%"});
+      schema.node(N{.id = "outlines", .key = "outlines", .category = "main", .title = "ブロックの輪郭",
+                    .description = "すべてのゴーストブロックに水色の枠線を付けます。", .type = T::Toggle, .defaultValue = "true",
+                    .currentValue = outlinesOn_ ? "true" : "false", .hasCurrentValue = true});
+      schema.node(N{.id = "fill", .key = "fill", .category = "main", .title = "色付きの塗りつぶし",
+                    .description = "透けた色付きの面で表示します。輪郭だけにしたいときはオフにします。", .type = T::Toggle,
+                    .defaultValue = "true", .currentValue = fillOn_ ? "true" : "false", .hasCurrentValue = true});
+      if (!loadedName_.empty()) addPlacementNodes(schema);
+    }
+    schema.node(N{.id = "refresh", .key = "refresh", .category = "main", .title = "一覧を更新",
+                  .description = "再スキャン: " + structuresDir_.string().substr(8), .type = T::Button});
+    if (!status_.empty())
+      schema.node(N{.id = "status", .category = "main", .title = status_, .type = T::Info});
+
+    if (!loadedName_.empty()) {
+      size_t total = 0;
+      for (const auto &m : materials_) total += m.count;
+      schema.node(N{.id = "materials", .category = "materials",
+                    .title = loadedName_ + "  (" + sizeText(loaded_) + "、" + std::to_string(total) + " ブロック)",
+                    .section = "Materials", .type = T::Info});
+      // One row per block: the launcher caps a single description at 1024 characters, and it stays under
+      // its 512-node limit with room for the controls above.
+      constexpr size_t kMaxRows = 400;
+      for (size_t k = 0; k < materials_.size() && k < kMaxRows; ++k)
+        schema.node(N{.id = "m" + std::to_string(k), .category = "materials",
+                      .title = std::to_string(materials_[k].count) + "   " + materials_[k].name,
+                      .description = materials_[k].was.empty() ? "" : "置き換え元: " + materials_[k].was,
+                      .section = "Materials", .type = T::Info});
+    }
+
+    addSettingsNodesLocked(schema);
+    addHelpNodes(schema);
+
+    publishing_ = true;
+    if (!mm::setConfigSchemaJson(kModule, schema.toJson())) ctx_->logger().warn("BE-Matica: settings page rejected");
+    publishing_ = false;
+    syncPanelLocked();
+  }
+
+  void addPlacementNodes(mm::ConfigSchemaBuilder &schema) {
+    using N = mm::ConfigNodeV2;
+    using T = mm::ConfigControlTypeV2;
+    // Same controls and directions as the panel's Move tab: the D-pad, the Y pair, then rotate and mirror.
+    static constexpr const char *kMoves[][3] = {
+        {"forward", "\u25B2  前へ", "十字キー(視点の向きに合わせます)"}, {"left", "\u25C0  左へ", "十字キー(視点の向きに合わせます)"},
+        {"right", "\u25B6  右へ", "十字キー(視点の向きに合わせます)"},     {"back", "\u25BC  後ろへ", "十字キー(視点の向きに合わせます)"},
+        {"up", "\u25B2  上げる (+Y)", "高さ (Y)"},            {"down", "\u25BC  下げる (-Y)", "高さ (Y)"},
+        {"rotate", "90\u00B0回転", "向き"},                 {"mirror", "反転", "向き"}};
+    for (const auto &m : kMoves)
+      schema.node(N{.id = m[0], .key = m[0], .category = "place", .title = m[1], .section = m[2],
+                    .type = T::Button, .disabled = locked_});
+
+    const char *mode = view_.layers == View::Layers::Single ? "single"
+                       : view_.layers == View::Layers::UpTo ? "upto"
+                                                            : "all";
+    N layers{.id = "layers", .key = "layers", .category = "place", .title = "表示", .section = "層",
+             .type = T::Choice, .choiceStyle = mm::ConfigChoiceStyleV2::Segmented, .defaultValue = "all",
+             .currentValue = mode, .hasCurrentValue = true};
+    layers.options = {{.value = "all", .label = "すべて"}, {.value = "single", .label = "1層だけ"},
+                      {.value = "upto", .label = "この層まで"}};
+    schema.node(std::move(layers));
+    schema.node(N{.id = "layer", .key = "layer", .category = "place", .title = "層", .section = "層",
+                  .type = T::SliderInt, .defaultValue = "1", .currentValue = std::to_string(view_.layer + 1),
+                  .hasCurrentValue = true, .minValue = "1", .maxValue = std::to_string(loaded_.size[1]),
+                  .step = "1"});
+    schema.node(N{.id = "layer_up", .key = "layer_up", .category = "place", .title = "層を上げる",
+                  .section = "層", .type = T::Button});
+    schema.node(N{.id = "layer_down", .key = "layer_down", .category = "place", .title = "層を下げる",
+                  .section = "層", .type = T::Button});
+  }
+
+  // The launcher doesn't restore toggle values between launches, so BE-Matica keeps its own.
+  fs::path settingsFile() const { return structuresDir_.parent_path() / "settings.txt"; }
+
+  void loadSettings() {
+    std::ifstream in(settingsFile());
+    for (std::string key, value; std::getline(in, key, '=') && std::getline(in, value);) {
+      if (key == "easyplace") easyPlaceOn_ = value == "1";
+      else if (key == "airplace") airPlaceOn_ = value == "1";
+      else if (key == "autoselect") autoSelectOn_ = value == "1";
+      else if (key == "hologram") hologramOn_ = value == "1";
+      else if (key == "textured") texturedOn_ = value == "1";
+      else if (key == "mcstyle") mcStyleOn_ = value == "1";
+      else if (key == "printer") printerOn_ = value == "1";
+      else if (key == "autoplace") autoPlaceOn_ = value == "1";
+      else if (key == "autoplace_cps") autoPlaceCps_ = std::clamp(std::atoi(value.c_str()), 1, 100);
+      else if (key == "printer_servers") printerServersOn_ = value == "1";
+      else if (key == "outlines") outlinesOn_ = value == "1";
+      else if (key == "fill") fillOn_ = value == "1";
+      else if (key == "opacity") opacity_ = std::clamp(std::atoi(value.c_str()), 10, 100);
+      else if (key == "structure") savedName_ = value;
+      else if (key == "origin") haveOrigin_ = std::sscanf(value.c_str(), "%d,%d,%d", &origin_[0], &origin_[1], &origin_[2]) == 3;
+      else if (key == "rotation") savedView_.rotation = std::clamp(std::atoi(value.c_str()), 0, 3);
+      else if (key == "mirror") savedView_.mirror = value == "1";
+      else if (key == "layers") savedView_.layers = static_cast<View::Layers>(std::clamp(std::atoi(value.c_str()), 0, 2));
+      else if (key == "layer") savedView_.layer = std::max(0, std::atoi(value.c_str()));
+      else if (key == "locked") locked_ = value == "1";
+      else if (key == "autolock") autoLockOn_ = value == "1";
+      else if (key == "autolock_pct") autoLockPct_ = std::clamp(std::atoi(value.c_str()), 1, 100);
+      else if (key == "remember") rememberOn_ = value == "1";
+      else if (key == "lookat") lookOn_ = value == "1";
+      else if (key == "helplang") helpLang_ = value == "en" || value == "es" || value == "pt" || value == "ja" ? value : "auto";
+      else if (key == "subs")
+        for (size_t start = 0; start < value.size();) {
+          const size_t end = std::min(value.find(';', start), value.size()), gt = value.find('>', start);
+          if (gt < end) subs_.emplace_back(value.substr(start, gt - start), value.substr(gt + 1, end - gt - 1));
+          start = end + 1;
+        }
+    }
+  }
+
+  void saveSettingsLocked() {
+    std::ofstream(settingsFile()) << "easyplace=" << easyPlaceOn_ << "\nairplace=" << airPlaceOn_ << "\nautoselect=" << autoSelectOn_ << "\nhologram=" << hologramOn_ << "\ntextured=" << texturedOn_ << "\nmcstyle=" << mcStyleOn_ << "\nprinter=" << printerOn_ << "\nautoplace=" << autoPlaceOn_ << "\nautoplace_cps=" << autoPlaceCps_ << "\nprinter_servers=" << printerServersOn_
+                                  << "\noutlines=" << outlinesOn_ << "\nfill=" << fillOn_ << "\nopacity=" << opacity_ << "\n"
+                                  << "structure=" << loadedName_ << "\norigin=" << origin_[0] << ',' << origin_[1] << ','
+                                  << origin_[2] << "\nrotation=" << view_.rotation << "\nmirror=" << view_.mirror
+                                  << "\nlayers=" << static_cast<int>(view_.layers) << "\nlayer=" << view_.layer
+                                  << "\nlocked=" << locked_ << "\nautolock=" << autoLockOn_
+                                  << "\nautolock_pct=" << autoLockPct_ << "\nremember=" << rememberOn_
+                                  << "\nlookat=" << lookOn_ << "\nhelplang=" << helpLang_ << "\nsubs=";
+    std::ofstream(settingsFile(), std::ios::app) << [&] {
+      std::string out;
+      for (const auto &[from, to] : subs_) out += (out.empty() ? "" : ";") + from + ">" + to;
+      return out + "\n";
+    }();
+  }
+
+  void syncPanelLocked() {
+    panel_.setVisible(controls_);
+    pushMenuLocked();
+  }
+
+  // What BE-Matica's own menu shows: the same state the launcher's settings page is built from.
+  void pushMenuLocked() {
+    MenuModel m;
+    m.files = files_;
+    m.loaded = loadedName_;
+    m.status = status_;
+    if (!loadedName_.empty()) {
+      m.size = {loaded_.size[0], loaded_.size[1], loaded_.size[2]};
+      for (const auto &mat : materials_) m.blocks += mat.count;
+      m.layerCount = loaded_.size[1];
+    }
+    m.view = view_;
+    m.layerNo = view_.layer + 1;
+    m.hologramOk = hologramOk_, m.easyPlaceOk = easyPlaceOk_;
+    m.hologram = hologramOn_, m.textured = texturedOn_, m.mcstyle = mcStyleOn_, m.outlines = outlinesOn_, m.fill = fillOn_;
+    m.easyplace = easyPlaceOn_, m.airplace = airPlaceOn_, m.autoselect = autoSelectOn_, m.printer = printerOn_;
+    m.autoplace = autoPlaceOn_, m.printerServers = printerServersOn_;
+    m.locked = locked_, m.autolock = autoLockOn_, m.remember = rememberOn_, m.lookat = lookOn_;
+    m.opacity = opacity_, m.autoplaceCps = autoPlaceCps_, m.autolockPct = autoLockPct_;
+    panel_.setMenuModel(std::move(m));
+  }
+
+  // The look-at card reads the block under the crosshair only while it is on and BE-Matica is enabled.
+  void applyLookLocked() {
+    if (lookOn_ && enabled_) {
+      hologram::setLookListener([this](const hologram::LookInfo &info) { waila_.update(info); });
+    } else {
+      hologram::setLookListener(nullptr);
+      waila_.update({});
+    }
+  }
+
+  pl::mod::ModContext *ctx_ = nullptr;
+  MaterialsPanel panel_;
+  LookCard waila_;
+  bool lookOn_ = true;
+  std::string helpLang_ = "auto";  // auto | en | es | pt | ja
+  bool hologramOk_ = false, hologramOn_ = true, texturedOn_ = false, mcStyleOn_ = true, printerOn_ = false, printerServersOn_ = false, outlinesOn_ = true, fillOn_ = true;
+  bool easyPlaceOk_ = false, easyPlaceOn_ = false, airPlaceOn_ = true, autoSelectOn_ = true, autoPlaceOn_ = false;
+  int autoPlaceCps_ = 10;
+  int opacity_ = 45;
+  View view_;
+  // Placement kept across launches: the structure's world origin, and the name/view read at start-up.
+  std::array<int, 3> origin_{};
+  bool haveOrigin_ = false, locked_ = false;
+  bool autoLockOn_ = true, rememberOn_ = true;
+  int autoLockPct_ = 10;
+  int lastPct_ = -1;
+  bool originTyped_ = false;  // build progress at the last report, -1 until the structure's first check
+  std::string savedName_;
+  View savedView_;
+  fs::path structuresDir_;
+  // Recursive: the launcher may call back into onSetting while a settings page is being set.
+  std::recursive_mutex mu_;
+  bool publishing_ = false;
+  std::mutex repubMu_;
+  std::condition_variable repubCv_;
+  std::thread repubThread_;
+  std::chrono::steady_clock::time_point repubDue_;
+  bool repubPending_ = false, repubStop_ = false;
+  bool enabled_ = true;
+  bool controls_ = true;
+  std::vector<std::string> files_;
+  std::string status_;
+  Structure original_;  // the structure as read from its file
+  Structure loaded_;    // original_ with the substitutions applied: what the hologram and Easy Place use
+  std::vector<std::pair<std::string, std::string>> subs_;  // block -> replacement, without "minecraft:", in order
+  std::vector<std::string> originalNames_;  // block names in original_, for "Substituted for ..."
+  std::string loadedName_;
+  std::vector<Material> materials_;
+};
+
+}  // namespace bematica
+
+PL_REGISTER_MOD(bematica::Mod, bematica::Mod::instance())
