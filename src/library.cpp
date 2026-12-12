@@ -1,0 +1,146 @@
+#include "library.hpp"
+#include "itemmap.hpp"
+#include "litematic.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <system_error>
+
+namespace bematica {
+
+namespace fs = std::filesystem;
+
+std::vector<fs::path> findStructures(const std::vector<fs::path> &dirs, std::vector<fs::path> *unreadable) {
+  std::vector<fs::path> files;
+  for (const auto &dir : dirs) {
+    std::error_code ec;
+    fs::directory_iterator it(dir, ec);
+    if (ec && unreadable) unreadable->push_back(dir);
+    for (fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
+      const auto &p = it->path();
+      const bool known = p.extension() == ".mcstructure" || p.extension() == ".litematic";
+      const bool taken = std::any_of(files.begin(), files.end(), [&](const fs::path &f) { return f.filename() == p.filename(); });
+      if (known && !taken && it->is_regular_file(ec)) files.push_back(p);
+    }
+  }
+  std::sort(files.begin(), files.end(), [](const fs::path &a, const fs::path &b) { return a.filename() < b.filename(); });
+  return files;
+}
+
+bool loadStructureFile(const fs::path &file, Structure &out, std::string &error) {
+  // Bigger files are far beyond any structure a phone can preview.
+  constexpr std::uintmax_t kMaxFileSize = 128u << 20;
+  std::error_code ec;
+  const auto size = fs::file_size(file, ec);
+  if (ec) {
+    error = "cannot read file";
+    return false;
+  }
+  if (size > kMaxFileSize) {
+    error = "file larger than 128 MB";
+    return false;
+  }
+  std::ifstream in(file, std::ios::binary);
+  std::vector<uint8_t> data(size);
+  if (!in.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(size))) {
+    error = "cannot read file";
+    return false;
+  }
+  if (file.extension() != ".litematic") return loadMcstructure(data, out, error);
+  LitematicInfo info;
+  return loadLitematic(data, out, info, error);
+}
+
+std::vector<Material> countMaterials(const Structure &s) {
+  std::vector<size_t> perEntry(s.palette.size());
+  for (const auto &layer : s.layers)
+    for (int32_t idx : layer)
+      if (idx >= 0) ++perEntry[idx];
+
+  // Several palette entries can be the same block with different states (e.g. stair directions).
+  std::vector<Material> out;
+  for (size_t k = 0; k < s.palette.size(); ++k) {
+    if (!perEntry[k]) continue;
+    std::string name = s.palette[k].name;
+    if (name.rfind("minecraft:", 0) == 0) name.erase(0, 10);
+    if (name == "air" || name == "structure_void") continue;
+    auto it = std::find_if(out.begin(), out.end(), [&](const Material &m) { return m.name == name; });
+    if (it == out.end()) out.push_back({std::move(name), perEntry[k]});
+    else it->count += perEntry[k];
+  }
+  std::sort(out.begin(), out.end(), [](const Material &a, const Material &b) {
+    return a.count != b.count ? a.count > b.count : a.name < b.name;
+  });
+  return out;
+}
+
+std::vector<Material> materialProgress(const Structure &s, const std::array<int, 3> &origin, const View &view,
+                                       bool visibleOnly, const std::unordered_set<uint64_t> &placed,
+                                       const std::map<std::string, size_t> *inventory) {
+  const auto names = [&](size_t k) {
+    std::string name = s.palette[k].name;
+    if (name.rfind("minecraft:", 0) == 0) name.erase(0, 10);
+    return name == "air" || name == "structure_void" ? std::string() : name;
+  };
+  int y0 = 0, y1 = s.size[1] - 1;
+  if (visibleOnly && view.layers != View::Layers::All) {
+    y1 = std::min(y1, view.layer);
+    if (view.layers == View::Layers::Single) y0 = std::max(0, view.layer);
+  }
+  std::map<std::string, Material> byName;
+  for (const auto &layer : s.layers)
+    for (int x = 0; x < s.size[0]; ++x)
+      for (int y = y0; y <= y1; ++y)
+        for (int z = 0; z < s.size[2]; ++z)
+          if (const int32_t idx = layer[s.index(x, y, z)]; idx >= 0)
+            if (std::string name = names(idx); !name.empty()) ++byName[name].count;
+  View all = view;
+  all.layers = View::Layers::All;
+  std::map<std::string, size_t> built;
+  for (uint64_t key : placed) {
+    const auto cell = unpackWorld(key);
+    const int32_t idx = expectedAt(s, origin, visibleOnly ? view : all, cell);
+    if (idx >= 0)
+      if (std::string name = names(idx); !name.empty()) ++built[name];
+  }
+  std::vector<Material> out;
+  for (auto &[name, m] : byName) {
+    m.name = name;
+    m.missing = m.count - std::min(m.count, built[name]);
+    std::string item = itemmap::itemFor("minecraft:" + name);
+    if (item.empty()) item = "minecraft:" + name;
+    if (inventory) {
+      m.haveKnown = true;
+      if (const auto it = inventory->find(item); it != inventory->end()) m.have = it->second;
+    }
+    out.push_back(std::move(m));
+  }
+  std::sort(out.begin(), out.end(), [](const Material &a, const Material &b) {
+    return a.count != b.count ? a.count > b.count : a.name < b.name;
+  });
+  return out;
+}
+
+void substituteBlock(Structure &s, const std::string &from, const BlockState &to) {
+  const std::string full = "minecraft:" + from;
+  for (auto &entry : s.palette) {
+    if (entry.name != full && entry.name != from) continue;
+    BlockState next = to;
+    for (size_t k = 0; k < next.states.keys.size(); ++k)
+      if (const nbt::Tag *old = entry.states.get(next.states.keys[k], next.states.items[k].type))
+        next.states.items[k] = *old;
+    entry = std::move(next);
+  }
+}
+
+void unpowerBlocks(Structure &s) {
+  for (auto &entry : s.palette) {
+    const std::string placed = itemmap::placedForm(entry.name);
+    if (placed == entry.name) continue;
+    entry.name = placed;
+    for (size_t k = 0; k < entry.states.keys.size(); ++k)
+      if (entry.states.keys[k] == "output_lit_bit") entry.states.items[k].i = 0;
+  }
+}
+
+}  // namespace bematica

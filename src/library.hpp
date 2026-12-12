@@ -1,0 +1,51 @@
+#pragma once
+
+#include "mcstructure.hpp"
+#include "mesh.hpp"
+
+#include <cstddef>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace bematica {
+
+// All .mcstructure and .litematic files directly inside the given folders, sorted by file name. A name found in an
+// earlier folder hides the same name in later ones. `unreadable` gets the folders that could not be listed.
+std::vector<std::filesystem::path> findStructures(const std::vector<std::filesystem::path> &dirs,
+                                                  std::vector<std::filesystem::path> *unreadable = nullptr);
+
+// Reads a .mcstructure, or converts a .litematic in memory.
+bool loadStructureFile(const std::filesystem::path &file, Structure &out, std::string &error);
+
+struct Material {
+  std::string name;  // without the "minecraft:" prefix
+  size_t count = 0;  // needed
+  std::string was;  // the structure's own blocks this one replaces (substitution), comma separated
+  size_t missing = 0;     // needed and not built correctly in the world yet (materialProgress only)
+  size_t have = 0;        // in the player's inventory (materialProgress only)
+  bool haveKnown = false; // false when the inventory could not be read
+};
+
+// Blocks needed to build the structure, most-used first. Air and structure voids are left out.
+std::vector<Material> countMaterials(const Structure &s);
+
+// countMaterials plus how much of each is still missing and how much the player carries. `placed` holds the world cells
+// (packWorld) the hologram found built; `visibleOnly` limits everything to the layers `view` shows. `inventory` maps item
+// names ("minecraft:oak_planks") to the count in the player's inventory, null when unknown. Blocks of the second layer
+// (waterlogging) are never tracked as built, so they stay missing.
+std::vector<Material> materialProgress(const Structure &s, const std::array<int, 3> &origin, const View &view,
+                                       bool visibleOnly, const std::unordered_set<uint64_t> &placed,
+                                       const std::map<std::string, size_t> *inventory);
+
+// Every block named `from` (without "minecraft:") becomes `to`. States that `to` also has keep the old block's value,
+// so stairs stay turned the same way; the others come from `to`.
+void substituteBlock(Structure &s, const std::string &from, const BlockState &to);
+
+// Powered repeaters, comparators, unlit torches and lit lamps become the form their item places (see itemmap::placedForm),
+// so they count, match the held item and get oriented like the rest. The comparator's lit bit is cleared with it.
+void unpowerBlocks(Structure &s);
+
+}  // namespace bematica

@@ -1,0 +1,1197 @@
+#include "hologram.hpp"
+
+#include "easyplace.hpp"
+#include "game.hpp"
+#include "game_identity.hpp"
+#include "game_capture.hpp"
+#include "itemmap.hpp"
+#include "mesh.hpp"
+#include "texresolve.hpp"
+#include "textured.hpp"
+#include "verify.hpp"
+
+#include <pl/Logger.hpp>
+#include <pl/memory/Hook.hpp>
+#include <pl/memory/Signature.hpp>
+#include <fmt/format.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <android/log.h>
+#include <cctype>
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <string>
+#include <string_view>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace bematica::hologram {
+namespace {
+
+using namespace game;
+
+constexpr size_t kMaxQuads = 200000;
+constexpr size_t kQuadBatch = 512;   // vertices per Tessellator batch stay well under its limits
+constexpr size_t kLineBatch = 1024;
+
+std::atomic<RenderLevelFn> gRenderLevelOrig{nullptr};
+void *gRenderLevelTarget = nullptr;
+TessBeginFn gBegin = nullptr;
+TessColorFn gColor = nullptr;
+TessVertexFn gVertex = nullptr;
+RenderMeshFn gRenderMesh = nullptr;
+
+// Written by the UI thread, read by the render thread.
+std::mutex gMu;
+std::shared_ptr<const Structure> gStructure;
+std::shared_ptr<const HologramMesh> gMesh;
+std::array<int, 3> gOrigin{};
+View gView;
+Vec3f gCamera{};
+bool gHaveCamera = false;
+std::array<int, 2> gForward{0, 1};  // the player's facing along X / Z, snapped to the nearer axis (guarded by gMu)
+std::atomic_bool gPlaceAtPlayer{false};
+pl::log::Logger *gLog = nullptr;
+std::atomic_bool gVisible{true};
+std::atomic<float> gAlpha{0.45f};
+std::atomic_bool gOutlines{true}, gFill{true};
+std::unordered_set<uint64_t> gPlaced;  // world positions already built correctly (guarded by gMu)
+std::unordered_map<uint64_t, verify::Cell> gMarks;  // built cells that are wrong or extra (guarded by gMu)
+std::shared_ptr<const verify::Markers> gMarkMesh;   // their markers, rebuilt with the mesh (guarded by gMu)
+VerifySettings gVerify;                             // guarded by gMu
+std::function<void(const verify::Counts &, size_t)> gVerifyListener;  // guarded by gMu
+std::vector<uint64_t> gPending;        // positions placed since the last check (guarded by gMu)
+bool gFullCheck = true;                 // check every shown block once (guarded by gMu)
+size_t gTotal = 0;                      // shown structure blocks, counted by the full check (guarded by gMu)
+std::function<void(size_t, size_t)> gProgress;  // guarded by gMu
+std::function<void(std::array<int, 3>)> gOriginListener;  // guarded by gMu
+std::array<int, 3> gReportedOrigin{};                     // last origin given to it (guarded by gMu)
+bool gOriginReported = false;                             // guarded by gMu
+GetBlockFn gGetBlock = nullptr;
+BlockRegistryFn gRegistry = nullptr;
+BlockLookupFn gLookup = nullptr;
+
+// Capture (guarded by gMu): the selected corners, the last block the crosshair hit, the running job, the inventory listener.
+std::optional<std::array<int, 3>> gSelect[2];
+std::atomic_bool gSelecting{false};
+bool gHaveLook = false;
+std::array<int, 3> gLookCell{};
+struct CaptureJob {
+  Capture cap;
+  std::function<void(size_t, size_t)> progress;
+  std::function<void(CaptureOutcome &&)> done;
+  int lastPct = -1;
+  bool started = false, chunkCheck = false;
+  unsigned chunkSlot = 0;
+};
+std::shared_ptr<CaptureJob> gJob;
+std::function<void(const std::map<std::string, size_t> &)> gInventoryListener;
+
+// What the look-at card last showed (guarded by gMu). A new listener forgets it so the card refreshes.
+struct LookKey {
+  bool valid = false;
+  uintptr_t type = 0;  // untagged BlockType under the crosshair
+  std::shared_ptr<const Structure> structure;
+  int32_t palette = -1;  // the structure's palette index for that cell, -1 when it wants nothing there
+  bool ghost = false;    // the crosshair is on an unplaced ghost block at `cell`; `type` is then the world's block there
+  std::array<int, 3> cell{};
+  bool operator==(const LookKey &o) const = default;
+};
+LookKey gLookKey;
+std::function<void(const LookInfo &)> gLookListener;  // guarded by gMu
+
+bool finite(const Vec3f &v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+
+constexpr size_t kMaxMarkers = 4000;
+
+int unpackAxis(uint64_t v) { return static_cast<int>(v & 0x100000 ? static_cast<int64_t>(v) - 0x200000 : static_cast<int64_t>(v)); }
+
+void rebuildLocked() {
+  // With the textured view on and the atlas ready the mesh also carries the texture coordinates of every face.
+  const auto atlas = textured::atlasWanted() ? textured::atlas() : nullptr;
+  std::optional<TextureResolver> resolver;
+  if (atlas) resolver.emplace(*atlas);
+  // Right block, wrong states: hidden like a built one unless orientation markers show it. A wrong block replaces its
+  // ghost by a marker. Both only while the verifier is on; off, only same-type cells are hidden, as before.
+  std::unordered_set<uint64_t> hidden;
+  std::vector<verify::Marked> marked;
+  for (const auto &[key, kind] : gMarks) {
+    using verify::Cell;
+    const bool marker = gVerify.on && (kind == Cell::WrongType ? gVerify.wrongBlock
+                                       : kind == Cell::WrongState ? gVerify.wrongOrientation : gVerify.extra);
+    if (kind != Cell::Extra && (marker || kind == Cell::WrongState)) hidden.insert(key);
+    if (marker) marked.push_back({unpackAxis(key >> 42), unpackAxis((key >> 21) & 0x1FFFFF), unpackAxis(key & 0x1FFFFF), kind});
+  }
+  hidden.insert(gPlaced.begin(), gPlaced.end());
+  gMarkMesh = marked.empty() ? nullptr : std::make_shared<const verify::Markers>(verify::buildMarkers(marked, kMaxMarkers));
+  gMesh = gStructure ? std::make_shared<const HologramMesh>(
+                           buildMesh(*gStructure, gOrigin, gView, kMaxQuads, &hidden, resolver ? &*resolver : nullptr))
+                     : nullptr;
+}
+
+void submit(void *screenContext, void *tess, void *material) {
+  char scratch[0x58]{};  // the game writes per-draw state here
+  gRenderMesh(screenContext, tess, material, scratch);
+}
+
+void drawQuads(void *sc, void *tess, void *mat, const std::vector<Quad> &quads, const Vec3f &cam, float alpha) {
+  for (size_t from = 0; from < quads.size(); from += kQuadBatch) {
+    const size_t to = std::min(quads.size(), from + kQuadBatch);
+    gBegin(tess, nullptr, QuadList, static_cast<int>((to - from) * 4), 0);
+    for (size_t i = from; i < to; ++i) {
+      const Quad &q = quads[i];
+      gColor(tess, q.r, q.g, q.b, alpha);
+      for (const auto &v : q.v) gVertex(tess, v.x - cam.x, v.y - cam.y, v.z - cam.z);
+    }
+    submit(sc, tess, mat);
+  }
+}
+
+void drawLines(void *sc, void *tess, void *mat, const std::vector<Line> &lines, const Vec3f &cam,
+               std::array<float, 4> rgba = {0.3f, 0.75f, 1.0f, 1.0f}) {
+  for (size_t from = 0; from < lines.size(); from += kLineBatch) {
+    const size_t to = std::min(lines.size(), from + kLineBatch);
+    gBegin(tess, nullptr, LineList, static_cast<int>((to - from) * 2), 0);
+    gColor(tess, rgba[0], rgba[1], rgba[2], rgba[3]);
+    for (size_t i = from; i < to; ++i) {
+      const Line &l = lines[i];
+      gVertex(tess, l.a.x - cam.x, l.a.y - cam.y, l.a.z - cam.z);
+      gVertex(tess, l.b.x - cam.x, l.b.y - cam.y, l.b.z - cam.z);
+    }
+    submit(sc, tess, mat);
+  }
+}
+
+template <typename T> T at(void *base, unsigned offset) {
+  T v;
+  std::memcpy(&v, static_cast<char *>(base) + offset, sizeof(T));
+  return v;
+}
+
+// Copies 4 floats from a pointer that may not be valid: a bad address fails instead of crashing.
+bool readColor(const float *src, float out[4]) {
+  iovec local{out, 4 * sizeof(float)}, remote{const_cast<float *>(src), 4 * sizeof(float)};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(4 * sizeof(float));
+}
+
+bool looksLikeColor(const float *c) {
+  float v[4];
+  if (!readColor(c, v)) return false;
+  for (float x : v)
+    if (!(x >= 0.0f && x <= 1.0f)) return false;
+  return true;
+}
+
+// One line on the first drawn frame, to check this version's offsets against where the player stands.
+void logFirstFrame(void *screenContext, char *lrp, const Vec3f &cam, void *faceMat, void *lineMat) {
+  static std::atomic_bool logged{false};
+  if (logged.exchange(true)) return;
+  auto tint = [&](unsigned offset) {
+    float c[4];
+    if (!readColor(at<float *>(screenContext, offset), c)) return std::string("unreadable");
+    return fmt::format("{:.2f} {:.2f} {:.2f} {:.2f}", c[0], c[1], c[2], c[3]);
+  };
+  __android_log_print(ANDROID_LOG_INFO, "BE-Matica",
+                      "Hologram first frame: camera %.2f %.2f %.2f (vec@0x614 %.2f %.2f %.2f), face material %p %p, "
+                      "line material %p %p, tint %s",
+                      cam.x, cam.y, cam.z, at<float>(lrp, 0x614), at<float>(lrp, 0x618), at<float>(lrp, 0x61c),
+                      at<void *>(faceMat, 0), at<void *>(faceMat, 8), at<void *>(lineMat, 0), at<void *>(lineMat, 8),
+                      tint(0x30).c_str());
+}
+
+// Copies memory that may not be mapped: a bad address fails instead of crashing.
+bool safeRead(const void *src, void *dst, size_t n) {
+  iovec local{dst, n}, remote{reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(src) & 0x00FFFFFFFFFFFFFFULL), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+
+VirtualIdentity gLevel{off::Level_vtGetHitResult}, gSource{off::BlockSource_vtSetBlock};
+
+bool aimRay(const char *levelRenderer, Vec3f &eye, Vec3f &dir, int32_t &hitType, BlockPos &hitPos) {
+  static int levelField = -1;
+  void *level = gLevel.field(levelRenderer, levelField);
+  if (!level) {
+    levelField = gLevel.find(levelRenderer, 0, 0x1000);
+    level = gLevel.field(levelRenderer, levelField);
+  }
+  if (!level) return false;
+  const char *hr = static_cast<const char *>(reinterpret_cast<GetHitResultFn>(gLevel.function)(level));
+  Vec3f d{};
+  if (!hr || !safeRead(hr + off::HitResult_rayStart, &eye, sizeof(eye)) || !safeRead(hr + off::HitResult_rayDir, &d, sizeof(d)) ||
+      !safeRead(hr + off::HitResult_type, &hitType, sizeof(hitType)) || !safeRead(hr + off::HitResult_pos, &hitPos, sizeof(hitPos)))
+    return false;
+  const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+  if (!(len > 1e-4f) || !finite(eye)) return false;
+  dir = {d.x / len, d.y / len, d.z / len};
+  return true;
+}
+
+void *blockSource(const char *levelRenderer) {
+  static int offset = -1;
+  static bool onPlayer = false;
+  const char *player = nullptr;
+  safeRead(levelRenderer + off::LevelRenderer_levelRendererPlayer, &player, sizeof(player));
+  if (void *source = gSource.field(onPlayer ? player : levelRenderer, offset)) return source;
+  for (const char *owner : {levelRenderer, player}) {
+    offset = gSource.find(owner, 0, 0x1000);
+    if (offset >= 0) {
+      onPlayer = owner == player;
+      return gSource.field(owner, offset);
+    }
+  }
+  return nullptr;
+}
+
+// BlockType of a block name, untagged. Render thread only.
+uintptr_t typeOf(const std::string &name) {
+  static std::unordered_map<std::string, uintptr_t> types;
+  auto it = types.find(name);
+  if (it != types.end()) return it->second;
+  const HashedString hs(name);
+  const uintptr_t t = reinterpret_cast<uintptr_t>(gLookup(gRegistry(), &hs)) & 0x00FFFFFFFFFFFFFFULL;
+  types.emplace(name, t);
+  return t;
+}
+
+// A world block's type with powered/unlit forms folded onto the form the item places (see itemmap::kPoweredForms): a
+// repeater the circuit has switched on still counts as built. Render thread only.
+uintptr_t familyOf(uintptr_t type) {
+  static std::unordered_map<uintptr_t, uintptr_t> folded;
+  if (folded.empty())
+    for (const auto &f : itemmap::kPoweredForms)
+      if (const uintptr_t saved = typeOf("minecraft:" + std::string(f.saved)))
+        folded.emplace(saved, typeOf("minecraft:" + std::string(f.placed)));
+  const auto it = folded.find(type);
+  return it != folded.end() ? it->second : type;
+}
+
+uintptr_t untag(const void *p) { return reinterpret_cast<uintptr_t>(p) & 0x00FFFFFFFFFFFFFFULL; }
+
+// Block types a placement just replaces (air and the like). Render thread only.
+bool clearType(uintptr_t type) {
+  static std::unordered_set<uintptr_t> types;
+  if (types.empty())
+    for (const char *n : {"air", "water", "flowing_water", "lava", "flowing_lava", "short_grass", "tall_grass"})
+      if (const uintptr_t t = typeOf(std::string("minecraft:") + n)) types.insert(t);
+  return types.count(type) > 0;
+}
+
+// Blocks the structure wants in the shown layers. No world reads.
+size_t countWanted(const Structure &s, const View &view) {
+  std::vector<char> block(s.palette.size());
+  for (size_t k = 0; k < block.size(); ++k) block[k] = s.palette[k].name != "minecraft:air" && s.palette[k].name != "minecraft:structure_void";
+  size_t n = 0;
+  for (int x = 0; x < s.size[0]; ++x)
+    for (int y = 0; y < s.size[1]; ++y) {
+      if ((view.layers == View::Layers::Single && y != view.layer) || (view.layers == View::Layers::UpTo && y > view.layer)) continue;
+      for (int z = 0; z < s.size[2]; ++z) {
+        const int32_t idx = s.layers[0][s.index(x, y, z)];
+        n += idx >= 0 && block[idx];
+      }
+    }
+  return n;
+}
+
+// The verifier's scan of the world against the structure, render thread only. Cells are numbered over the shown box
+// (viewSize) x-major, then y, then z.
+verify::Scanner gScan;
+std::array<int, 3> gScanOrigin{}, gScanSize{};
+View gScanView;
+std::unordered_map<int32_t, const void *> gExpected;  // palette index -> the Block with the structure's states, null = unknown
+
+std::array<int, 3> scanCell(size_t i) {
+  const int sz = gScanSize[2], sy = gScanSize[1];
+  return {gScanOrigin[0] + static_cast<int>(i / (static_cast<size_t>(sy) * sz)), gScanOrigin[1] + static_cast<int>(i / sz % sy),
+          gScanOrigin[2] + static_cast<int>(i % sz)};
+}
+
+// How the world's block at `world` compares with what the structure wants there; `last` when it can't be read.
+verify::Cell cellState(void *source, const Structure &s, std::array<int, 3> world, verify::Cell last) {
+  bool wantsAir;
+  const int32_t want = expectedAt(s, gScanOrigin, gScanView, world, &wantsAir);
+  if (want < 0 && !wantsAir) return verify::Cell::Skip;
+  const void *block = gGetBlock(source, BlockPos{world[0], world[1], world[2]});
+  const void *type = nullptr;
+  if (!block || !safeRead(static_cast<const char *>(block) + off::Block_blockType, &type, 8) || !type) return last;
+  const uintptr_t worldType = untag(type);
+  if (want < 0) return verify::classify(false, clearType(worldType), false, false);
+  const BlockState &bs = s.palette[want];
+  const uintptr_t family = familyOf(worldType);
+  const bool sameType = family == typeOf(bs.name);
+  bool sameState = true;
+  // Powered forms were folded onto the placed one, so their states differ by design.
+  if (sameType && family == worldType && !bs.states.items.empty()) {
+    auto [it, fresh] = gExpected.try_emplace(want, nullptr);
+    if (fresh) it->second = easyplace::blockWithStates(bs, gScanView);
+    sameState = !it->second || untag(it->second) == untag(block);
+  }
+  return verify::classify(true, !sameType && clearType(worldType), sameType, sameState);
+}
+
+// Checks the world against the structure on the render thread through the level renderer's BlockSource: positions
+// placed since the last frame at once, everything else by a scan limited to ~1.5 ms a frame, repeated 4 times a second
+// once it has covered the whole box. Built cells leave the ghost mesh; wrong ones become markers.
+void refreshPlaced(const char *levelRenderer, const Structure &s) {
+  using Clock = std::chrono::steady_clock;
+  using verify::Cell;
+  static Clock::time_point nextSweep, lastRebuild;
+  static bool dirty = false;  // the hidden set or markers changed, the mesh is stale
+  static verify::Counts lastCounts;
+  static size_t lastBuilt = SIZE_MAX, lastTotal = SIZE_MAX;
+  std::vector<uint64_t> pending;
+  bool full;
+  std::array<int, 3> origin;
+  View view;
+  {
+    std::lock_guard lock(gMu);
+    full = gFullCheck;
+    gFullCheck = false;
+    pending.swap(gPending);
+    origin = gOrigin, view = gView;
+  }
+  if (full) {  // after showing or moving: start the scan over
+    const auto size = viewSize(s, view);
+    gScan.reset(static_cast<size_t>(size[0]) * size[1] * size[2]);
+    gScanOrigin = origin, gScanSize = size, gScanView = view;
+    gExpected.clear();
+    nextSweep = {};
+    const size_t total = countWanted(s, view);
+    std::lock_guard lock(gMu);
+    gTotal = total;
+  }
+  if (pending.empty() && gScan.size() == 0) return;
+  void *source = blockSource(levelRenderer);
+  if (!source) return;
+  struct Delta {
+    uint64_t key;
+    Cell from, to;
+  };
+  std::vector<Delta> deltas;
+  auto record = [&](size_t i, Cell from, Cell to) {
+    const auto c = scanCell(i);
+    deltas.push_back({packWorld(c[0], c[1], c[2]), from, to});
+  };
+  for (uint64_t key : pending) {  // just placed
+    const std::array<int, 3> c{unpackAxis(key >> 42), unpackAxis((key >> 21) & 0x1FFFFF), unpackAxis(key & 0x1FFFFF)};
+    const int dx = c[0] - gScanOrigin[0], dy = c[1] - gScanOrigin[1], dz = c[2] - gScanOrigin[2];
+    if (dx < 0 || dy < 0 || dz < 0 || dx >= gScanSize[0] || dy >= gScanSize[1] || dz >= gScanSize[2]) continue;
+    const size_t i = (static_cast<size_t>(dx) * gScanSize[1] + dy) * gScanSize[2] + dz;
+    const Cell was = gScan.state(i), now = cellState(source, s, c, was);
+    if (gScan.set(i, now)) record(i, was, now);
+    if (gLog) gLog->info("Hologram: placement {} {} {} checks as state {}", c[0], c[1], c[2], static_cast<int>(now));
+  }
+  if (gScan.size() > 0 && Clock::now() >= nextSweep) {
+    const size_t sweeps = gScan.sweeps();
+    const auto deadline = Clock::now() + std::chrono::microseconds(1500);
+    while (gScan.sweeps() == sweeps && Clock::now() < deadline)
+      gScan.step(128, [&](size_t i) { return cellState(source, s, scanCell(i), gScan.state(i)); }, record);
+    if (gScan.sweeps() != sweeps) nextSweep = Clock::now() + std::chrono::milliseconds(250);
+  }
+  std::function<void(size_t, size_t)> progress;
+  std::function<void(const verify::Counts &, size_t)> verifyListener;
+  verify::Counts counts;
+  size_t built, total;
+  {
+    std::lock_guard lock(gMu);
+    if (gFullCheck) return;  // moved while checking: these positions are stale, the next frame redoes it
+    auto shown = [](Cell c) { return c != Cell::Missing && c != Cell::Skip; };  // only these change the mesh
+    for (const Delta &d : deltas) {
+      gPlaced.erase(d.key), gMarks.erase(d.key);
+      if (d.to == Cell::Correct) gPlaced.insert(d.key);
+      else if (d.to == Cell::WrongType || d.to == Cell::WrongState || d.to == Cell::Extra) gMarks[d.key] = d.to;
+      dirty |= shown(d.from) || shown(d.to);
+    }
+    // The scan changes things in bulk, so its changes wait for a quarter second; a placement shows at once.
+    // While Auto place is placing many blocks a second, a rebuild per placement would cost the frame rate.
+    if (dirty && ((!pending.empty() && !easyplace::autoPlaceActive()) || Clock::now() - lastRebuild >= std::chrono::milliseconds(250))) {
+      rebuildLocked();
+      dirty = false, lastRebuild = Clock::now();
+    }
+    counts = gScan.counts(), total = gTotal;
+    built = counts.correct + (gVerify.on && gVerify.wrongOrientation ? 0 : counts.wrongState);
+    progress = gProgress, verifyListener = gVerifyListener;
+  }
+  if (progress && (built != lastBuilt || total != lastTotal)) progress(built, total);
+  if (verifyListener && (!(counts == lastCounts) || total != lastTotal)) verifyListener(counts, total);
+  lastBuilt = built, lastTotal = total, lastCounts = counts;
+}
+
+bool placedAt(int x, int y, int z) {
+  std::lock_guard lock(gMu);
+  return gPlaced.count(packWorld(x, y, z)) > 0;
+}
+
+// First ghost block along the ray within `reach` blocks (voxel walk).
+bool hoveredCell(const Structure &s, const std::array<int, 3> &origin, const View &view, Vec3f eye, Vec3f dir,
+                 std::array<int, 3> &out, float *entry = nullptr) {
+  constexpr float reach = 8.0f;
+  int c[3] = {static_cast<int>(std::floor(eye.x)), static_cast<int>(std::floor(eye.y)), static_cast<int>(std::floor(eye.z))};
+  const float p[3] = {eye.x, eye.y, eye.z}, d[3] = {dir.x, dir.y, dir.z};
+  int step[3];
+  float tMax[3], tDelta[3];
+  for (int k = 0; k < 3; ++k) {
+    step[k] = d[k] > 0 ? 1 : -1;
+    tDelta[k] = d[k] != 0 ? std::fabs(1.0f / d[k]) : 1e30f;
+    const float edge = d[k] > 0 ? c[k] + 1 - p[k] : p[k] - c[k];
+    tMax[k] = d[k] != 0 ? edge * tDelta[k] : 1e30f;
+  }
+  for (float t = 0; t <= reach;) {
+    if (expectedAt(s, origin, view, {c[0], c[1], c[2]}) >= 0 && !placedAt(c[0], c[1], c[2])) {
+      out = {c[0], c[1], c[2]};
+      if (entry) *entry = t;
+      return true;
+    }
+    const int k = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
+    t = tMax[k];
+    tMax[k] += tDelta[k];
+    c[k] += step[k];
+  }
+  return false;
+}
+
+// Entry distance where the aim ray enters a world block's unit cube.
+bool rayBlockEntry(Vec3f eye, Vec3f dir, const BlockPos &pos, float &entry) {
+  float near = 0.0f, far = 1e30f;
+  const float min[3] = {static_cast<float>(pos.x), static_cast<float>(pos.y), static_cast<float>(pos.z)};
+  const float max[3] = {min[0] + 1.0f, min[1] + 1.0f, min[2] + 1.0f};
+  const float origin[3] = {eye.x, eye.y, eye.z}, direction[3] = {dir.x, dir.y, dir.z};
+  for (int k = 0; k < 3; ++k) {
+    if (std::fabs(direction[k]) < 1e-6f) {
+      if (origin[k] < min[k] || origin[k] > max[k]) return false;
+      continue;
+    }
+    float a = (min[k] - origin[k]) / direction[k], b = (max[k] - origin[k]) / direction[k];
+    if (a > b) std::swap(a, b);
+    near = std::max(near, a), far = std::min(far, b);
+    if (near > far) return false;
+  }
+  entry = near;
+  return far >= 0.0f;
+}
+
+// Corner brackets around the hovered ghost block, gently breathing outward. Thin flat strips (both sides) on each face.
+void drawHover(void *sc, void *tess, void *mat, const std::array<int, 3> &cell, const Vec3f &cam) {
+  static const auto start = std::chrono::steady_clock::now();
+  const float secs = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+  const float pulse = 0.5f + 0.5f * std::sin(secs * 6.2832f);
+  const float gap = 0.02f + 0.05f * pulse, size = 1 + 2 * gap;
+  const float len = (0.22f + 0.05f * pulse) / size, width = 0.06f / size;
+  static constexpr float kFace[6][4][3] = {  // origin, U, V, outward normal (unit cube)
+      {{0, 0, 0}, {1, 0, 0}, {0, 0, 1}, {0, -1, 0}}, {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}, {0, 1, 0}},
+      {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, -1}}, {{0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
+      {{0, 0, 0}, {0, 0, 1}, {0, 1, 0}, {-1, 0, 0}}, {{1, 0, 0}, {0, 0, 1}, {0, 1, 0}, {1, 0, 0}}};
+  const float base[3] = {cell[0] - gap - cam.x, cell[1] - gap - cam.y, cell[2] - gap - cam.z};
+  auto at = [&](const float (*f)[3], float a, float b) {
+    return Vec3f{base[0] + size * (f[0][0] + a * f[1][0] + b * f[2][0]), base[1] + size * (f[0][1] + a * f[1][1] + b * f[2][1]),
+                 base[2] + size * (f[0][2] + a * f[1][2] + b * f[2][2])};
+  };
+  gBegin(tess, nullptr, QuadList, 6 * 4 * 2 * 2 * 4, 0);
+  gColor(tess, 0.38f, 0.44f, 0.91f, 0.95f);
+  auto rect = [&](const float (*f)[3], float a0, float b0, float a1, float b1) {
+    const Vec3f q[4] = {at(f, a0, b0), at(f, a1, b0), at(f, a1, b1), at(f, a0, b1)};
+    for (int k = 0; k < 4; ++k) gVertex(tess, q[k].x, q[k].y, q[k].z);
+    for (int k = 3; k >= 0; --k) gVertex(tess, q[k].x, q[k].y, q[k].z);
+  };
+  for (const auto &f : kFace)
+    for (int cu = 0; cu < 2; ++cu)
+      for (int cv = 0; cv < 2; ++cv) {
+        const float a = cu, b = cv, da = cu ? -1.0f : 1.0f, db = cv ? -1.0f : 1.0f;
+        rect(f, std::min(a, a + da * len), std::min(b, b + db * width), std::max(a, a + da * len), std::max(b, b + db * width));
+        rect(f, std::min(a, a + da * width), std::min(b, b + db * len), std::max(a, a + da * width), std::max(b, b + db * len));
+      }
+  submit(sc, tess, mat);
+}
+
+// A libc++ std::string at `at` that spells a "minecraft:" block name, or "". Both layouts are tried (short strings
+// inline, long ones behind a pointer), so this doesn't depend on which bit marks the layout in this build.
+std::string nameAt(const char *at) {
+  unsigned char hdr[24];
+  if (!safeRead(at, hdr, sizeof(hdr))) return {};
+  uint64_t size = 0, data = 0;
+  std::memcpy(&size, hdr + 8, 8), std::memcpy(&data, hdr + 16, 8);
+  struct Form {
+    const char *text;
+    size_t size;
+  };
+  uint64_t borrowed = 0;
+  std::memcpy(&borrowed, hdr, sizeof(borrowed));
+  const Form forms[] = {{reinterpret_cast<const char *>(borrowed), static_cast<size_t>(size)}, {at + 1, static_cast<size_t>(hdr[0] >> 1)}, {at + 1, static_cast<size_t>(hdr[0] & 0x7F)},
+                        {reinterpret_cast<const char *>(data & 0x00FFFFFFFFFFFFFFULL), static_cast<size_t>(size)}};
+  for (const Form &f : forms) {
+    if (f.size < 10 || f.size > 128) continue;
+    std::string s(f.size, '\0');
+    if (!safeRead(f.text, s.data(), f.size) || s.compare(0, 10, "minecraft:") != 0) continue;
+    if (std::all_of(s.begin(), s.end(), [](char c) { return c >= 0x20 && c < 0x7F; })) return s;
+  }
+  return {};
+}
+
+}  // namespace
+
+std::string nameField(const void *obj, std::atomic<int> &offset) {
+  const char *o = static_cast<const char *>(obj);
+  if (const int at = offset.load(std::memory_order_relaxed); at >= 0) return nameAt(o + at);
+  for (int at = 0; at < 0x200; at += 8)
+    if (std::string name = nameAt(o + at); !name.empty()) {
+      offset.store(at, std::memory_order_relaxed);
+      return name;
+    }
+  return {};
+}
+
+namespace {
+
+// The block name stored in a BlockType, cached per type: found by scanning the first 0x200 bytes once, then read at
+// the same offset. "" if the type has no such name.
+std::string blockName(uintptr_t type) {
+  static std::unordered_map<uintptr_t, std::string> names;  // render thread only
+  static int nameOffset = -1;
+  if (auto it = names.find(type); it != names.end()) return it->second;
+  const char *obj = reinterpret_cast<const char *>(type);
+  std::string name = nameOffset >= 0 ? nameAt(obj + nameOffset) : std::string();
+  for (int off = 0; nameOffset < 0 && name.empty() && off < 0x200; off += 8) {
+    name = nameAt(obj + off);
+    if (!name.empty()) {
+      nameOffset = off;
+      if (gLog) gLog->info("BE-Matica: WAILA name field at +{:#x}", off);
+    }
+  }
+  names.emplace(type, name);
+  return name;
+}
+
+// "minecraft:oak_planks" -> "Oak Planks".
+std::string displayName(const std::string &id) {
+  std::string out = id.substr(id.find(':') + 1);  // no ':' gives npos + 1 = 0, keeping the whole name
+  bool wordStart = true;
+  for (char &c : out) {
+    if (c == '_') c = ' ', wordStart = true;
+    else if (wordStart) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c))), wordStart = false;
+  }
+  return out;
+}
+
+// The world's BlockType at a cell, untagged. 0 when it can't be read.
+uintptr_t worldType(void *source, const std::array<int, 3> &cell) {
+  if (!source) return 0;
+  const void *block = gGetBlock(source, BlockPos{cell[0], cell[1], cell[2]});
+  const void *type = nullptr;
+  if (block && safeRead(static_cast<const char *>(block) + off::Block_blockType, &type, 8) && type)
+    return reinterpret_cast<uintptr_t>(type) & 0x00FFFFFFFFFFFFFFULL;
+  return 0;
+}
+
+// The BlockSource vtable slot of getChunk(ChunkPos), read out of BlockSource::getBlock's own code: the `ldr x8, [x8, #slot]`
+// right before its first `blr x8`. 0 when that is not found.
+unsigned chunkSlotOf(const void *getBlock) {
+  uint32_t code[64];
+  if (!safeRead(getBlock, code, sizeof(code))) return 0;
+  for (size_t i = 1; i < 64; ++i)
+    if (code[i] == 0xD63F0100 && (code[i - 1] & 0xFFC003FF) == 0xF9400108) return ((code[i - 1] >> 10) & 0xFFF) * 8;
+  return 0;
+}
+
+// Whether the chunk holding block column (x, z) is loaded. getBlock reads air from an unloaded chunk, so this is the only
+// way to tell it from real air.
+bool chunkLoaded(void *source, unsigned slot, int x, int z) {
+  void **vtable = nullptr;
+  void *fn = nullptr;
+  if (!safeRead(source, &vtable, 8) || !vtable || !safeRead(vtable + slot / sizeof(void *), &fn, 8) || !fn) return false;
+  const int pos[2] = {x >> 4, z >> 4};
+  return reinterpret_cast<void *(*)(void *, const int *)>(fn)(source, pos) != nullptr;
+}
+
+// Runs the capture job a few milliseconds per frame, on the render thread like every other world read.
+void pumpCapture(const char *levelRenderer, const Vec3f &cam) {
+  std::shared_ptr<CaptureJob> job;
+  {
+    std::lock_guard lock(gMu);
+    job = gJob;
+  }
+  if (!job) return;
+  const auto finish = [&](CaptureOutcome out) {
+    {
+      std::lock_guard lock(gMu);
+      gJob.reset();
+    }
+    job->done(std::move(out));
+  };
+  void *source = blockSource(levelRenderer);
+  if (!source || !gGetBlock) return finish({false, "The world is not ready", {}, {}});
+  if (!job->started) {
+    job->started = true;
+    // Self-check, so a game update that moves the slot can't send us into the wrong function: the chunk the player stands
+    // in must read as loaded, and a chunk a million blocks away as not.
+    job->chunkSlot = chunkSlotOf(reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(gGetBlock) & 0x00FFFFFFFFFFFFFFULL));
+    job->chunkCheck = job->chunkSlot && chunkLoaded(source, job->chunkSlot, static_cast<int>(std::floor(cam.x)), static_cast<int>(std::floor(cam.z))) &&
+                      !chunkLoaded(source, job->chunkSlot, 1 << 24, 1 << 24);
+    if (gLog) gLog->info("Capture: chunk slot {:#x}, loaded-chunk check {}", job->chunkSlot, job->chunkCheck ? "works" : "FAILED");
+  }
+  const Capture::Reader read = [&](int x, int y, int z) {
+    Capture::Cell cell;
+    if (job->chunkCheck && !chunkLoaded(source, job->chunkSlot, x, z)) return Capture::Cell{false, 0};
+    cell.block = reinterpret_cast<uintptr_t>(gGetBlock(source, BlockPos{x, y, z})) & 0x00FFFFFFFFFFFFFFULL;
+    return cell;
+  };
+  const auto start = std::chrono::steady_clock::now();
+  bool done = false;
+  while (!done && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(3)) done = job->cap.step(read, 256);
+  const int pct = static_cast<int>(job->cap.done() * 10 / job->cap.total()) * 10;
+  if (pct != job->lastPct) {
+    job->lastPct = pct;
+    if (job->progress) job->progress(job->cap.done(), job->cap.total());
+  }
+  if (!done) return;
+  if (!job->cap.missingChunks().empty()) {
+    const auto [cx, cz] = *job->cap.missingChunks().begin();
+    return finish({false, "Move closer: " + std::to_string(job->cap.missingChunks().size()) + " chunk(s) of the selection are not loaded, e.g. around X " +
+                              std::to_string(cx * 16) + " Z " + std::to_string(cz * 16), {}, {}});
+  }
+  size_t unreadable = 0, incomplete = 0;
+  bool noStates = false;
+  CaptureOutcome out;
+  out.ok = true;
+  out.structure = job->cap.build([&](uintptr_t id) {
+    BlockState bs;
+    bs.states = nbt::makeCompound();
+    const char *block = reinterpret_cast<const char *>(id);
+    uintptr_t type = 0;
+    safeRead(block + off::Block_blockType, &type, 8);
+    bs.name = blockName(type & 0x00FFFFFFFFFFFFFFULL);
+    if (bs.name.empty()) {
+      ++unreadable;
+      bs.name = "minecraft:air";
+      return bs;
+    }
+    bool complete = false;
+    if (!easyplace::statesOf(block, bs.states, &complete)) noStates = true;
+    else if (!complete) {
+      ++incomplete;
+      if (gLog) gLog->info("Capture: {} has states the state list does not name, saved without them", bs.name);
+    }
+    return bs;
+  });
+  if (!job->chunkCheck) out.note += "Could not tell unloaded chunks from air, so load the whole area first. ";
+  if (unreadable) out.note += std::to_string(unreadable) + " block type(s) could not be named and became air. ";
+  if (noStates) out.note += "Block states could not be read: blocks were saved with default states. ";
+  else if (incomplete) out.note += std::to_string(incomplete) + " block type(s) lost some states. ";
+  finish(std::move(out));
+}
+
+// The 12 edges of the box between the corners `a` and `b` (world units).
+std::vector<Line> boxEdges(const Vec3f &a, const Vec3f &b) {
+  std::vector<Line> lines;
+  for (int axis = 0; axis < 3; ++axis) {
+    const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+    for (int i = 0; i < 4; ++i) {
+      float lo[3] = {a.x, a.y, a.z}, hi[3] = {b.x, b.y, b.z};
+      float p[3], q[3];
+      p[axis] = lo[axis], q[axis] = hi[axis];
+      p[u] = q[u] = i & 1 ? hi[u] : lo[u];
+      p[v] = q[v] = i & 2 ? hi[v] : lo[v];
+      lines.push_back({{p[0], p[1], p[2]}, {q[0], q[1], q[2]}});
+    }
+  }
+  return lines;
+}
+
+// The selection: the box in orange, and each corner cell in its own colour (point 1 green, point 2 red).
+void drawSelection(void *sc, void *tess, void *mat, const Vec3f &cam) {
+  std::optional<std::array<int, 3>> p[2];
+  {
+    std::lock_guard lock(gMu);
+    p[0] = gSelect[0], p[1] = gSelect[1];
+  }
+  const auto cell = [&](const std::array<int, 3> &c, const std::array<float, 4> &rgb, float grow) {
+    drawLines(sc, tess, mat,
+              boxEdges({c[0] - grow, c[1] - grow, c[2] - grow}, {c[0] + 1 + grow, c[1] + 1 + grow, c[2] + 1 + grow}), cam, rgb);
+  };
+  static constexpr std::array<float, 4> orange{1.0f, 0.6f, 0.1f, 1.0f}, green{0.3f, 1.0f, 0.3f, 1.0f}, red{1.0f, 0.3f, 0.3f, 1.0f};
+  if (p[0] && p[1]) {
+    const Box box = boxOf(*p[0], *p[1]);
+    drawLines(sc, tess, mat,
+              boxEdges({float(box.min[0]), float(box.min[1]), float(box.min[2])},
+                       {float(box.max[0] + 1.0f), float(box.max[1] + 1.0f), float(box.max[2] + 1.0f)}), cam, orange);
+  }
+  if (p[0]) cell(*p[0], green, 0.01f);
+  if (p[1]) cell(*p[1], red, 0.01f);
+}
+
+// Item counts of the local player's inventory about once a second, only while somebody listens, reported on a change.
+void pollInventory(const char *levelRenderer) {
+  static int64_t lastMs = 0;
+  static std::map<std::string, size_t> last;
+  static bool reported = false;
+  std::function<void(const std::map<std::string, size_t> &)> listener;
+  {
+    std::lock_guard lock(gMu);
+    listener = gInventoryListener;
+  }
+  if (!listener) {
+    reported = false;
+    return;
+  }
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  // Once a second, and when the count can't be read (the player is not found yet) only every 10 s: searching for the player
+  // is a scan of game memory, and this runs on the render thread whether or not the hologram is shown.
+  static int64_t retryAfterMs = 0;
+  if (now - lastMs < 1000 || now < retryAfterMs) return;
+  lastMs = now;
+  std::map<std::string, size_t> items;
+  if (!easyplace::inventoryCounts(levelRenderer, items)) {
+    retryAfterMs = now + 10000;
+    return;
+  }
+  if (reported && items == last) return;
+  last = items, reported = true;
+  listener(items);
+}
+
+// The ghost cell under the crosshair, unless the world block the game hits is nearer along the ray (a real block
+// in front of a ghost hides it).
+bool hoveredGhost(bool aimed, Vec3f eye, Vec3f dir, int32_t hitType, const BlockPos &hitPos, std::array<int, 3> &cell) {
+  if (!aimed) return false;
+  std::shared_ptr<const Structure> structure;
+  std::array<int, 3> origin;
+  View view;
+  {
+    std::lock_guard lock(gMu);
+    structure = gStructure, origin = gOrigin, view = gView;
+  }
+  float ghostEntry = 0.0f;
+  if (!structure || !hoveredCell(*structure, origin, view, eye, dir, cell, &ghostEntry)) return false;
+  if (hitType != 0) return true;
+  float worldEntry = 0.0f;
+  return rayBlockEntry(eye, dir, hitPos, worldEntry) && ghostEntry <= worldEntry + 1e-4f;
+}
+
+// Looks at the block under the crosshair and publishes what it is when that or the structure's wish for the cell
+// changes. The world read happens every frame, the name and the listener call only on a change.
+void updateLook(const char *levelRenderer, bool aimed, int32_t hitType, const BlockPos &pos, bool hovering,
+                const std::array<int, 3> &ghost) {
+  std::shared_ptr<const Structure> structure;
+  std::array<int, 3> origin;
+  View view;
+  std::function<void(const LookInfo &)> listener;
+  {
+    std::lock_guard lock(gMu);
+    if (!gLookListener) return;
+    structure = gStructure, origin = gOrigin, view = gView, listener = gLookListener;
+  }
+  LookKey key;
+  key.structure = structure;
+  void *source = blockSource(levelRenderer);
+  if (hovering && structure) {
+    key.valid = true, key.ghost = true, key.cell = ghost;
+    key.type = worldType(source, ghost);
+    key.palette = expectedAt(*structure, origin, view, ghost);
+  } else if (aimed && hitType == 0 && source) {
+    const void *block = gGetBlock(source, pos);
+    const void *type = nullptr;
+    if (block && safeRead(static_cast<const char *>(block) + off::Block_blockType, &type, 8) && type) {
+      key.valid = true;
+      key.type = reinterpret_cast<uintptr_t>(type) & 0x00FFFFFFFFFFFFFFULL;
+      if (structure) key.palette = expectedAt(*structure, origin, view, {pos.x, pos.y, pos.z});
+    }
+  }
+  {
+    std::lock_guard lock(gMu);
+    if (key == gLookKey) return;
+    gLookKey = key;
+  }
+  LookInfo info;
+  if (key.ghost) {
+    if (key.palette >= 0) {
+      const std::string &want = structure->palette[key.palette].name;
+      const std::string world = key.type ? blockName(key.type) : std::string();
+      const uintptr_t air = typeOf("minecraft:air");
+      const bool isAir = world == "minecraft:air" || (air != 0 && key.type == air);
+      const bool wrong = key.type != 0 && !isAir && typeOf(want) != familyOf(key.type);
+      info.valid = true, info.inside = true, info.name = displayName(want);
+      info.note = wrong ? "Wrong block: " + displayName(world) : "Not placed";
+      if (gLog) gLog->info("BE-Matica: WAILA ghost '{}' -> {}", want, info.note);
+    }
+  } else if (key.valid) {
+    std::string id = blockName(key.type);
+    if (id.empty() && structure)  // no name in the game's block: match the structure's names instead
+      for (const auto &p : structure->palette)
+        if (typeOf(p.name) == key.type) {
+          id = p.name;
+          break;
+        }
+    info.valid = true;
+    info.name = id.empty() ? "Unknown block" : displayName(id);
+    if (key.palette >= 0) {
+      const std::string &want = structure->palette[key.palette].name;
+      info.inside = true, info.match = typeOf(want) == familyOf(key.type), info.want = displayName(want);
+    }
+  }
+  listener(info);
+}
+
+std::atomic<int64_t> gLastLevelFrameMs{0};
+
+void renderLevelDetour(void *self, void *screenContext, void *frameRenderObject) {
+  gLastLevelFrameMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+  // The game can enter the detour before hook() has stored the original on the install thread.
+  RenderLevelFn orig;
+  while (!(orig = gRenderLevelOrig.load(std::memory_order_acquire))) std::this_thread::yield();
+  orig(self, screenContext, frameRenderObject);
+  if (!self || !screenContext) return;
+  // A capture and the inventory count don't depend on the hologram being shown.
+  if (char *player = at<char *>(self, off::LevelRenderer_levelRendererPlayer)) {
+    const Vec3f camera = at<Vec3f>(player, off::LevelRendererPlayer_cameraPos);
+    if (finite(camera)) pumpCapture(static_cast<const char *>(self), camera);
+  }
+  pollInventory(static_cast<const char *>(self));
+  if (!gVisible.load(std::memory_order_relaxed)) return;
+  easyplace::autoPlaceFrame(self);
+
+  void *tess = at<void *>(screenContext, off::ScreenContext_tessellator);
+  char *lrp = at<char *>(self, off::LevelRenderer_levelRendererPlayer);
+  if (!tess || !lrp) return;
+  const Vec3f cam = at<Vec3f>(lrp, off::LevelRendererPlayer_cameraPos);
+  if (!finite(cam)) return;
+
+  std::shared_ptr<const HologramMesh> mesh;
+  std::shared_ptr<const verify::Markers> markers;
+  VerifySettings vs;
+  std::function<void(std::array<int, 3>)> originListener;
+  {
+    std::lock_guard lock(gMu);
+    gCamera = cam;
+    gHaveCamera = true;
+    if (gPlaceAtPlayer.exchange(false)) {
+      // The camera sits at eye height (1.62 blocks above the feet).
+      gOrigin = {static_cast<int>(std::floor(cam.x)), static_cast<int>(std::floor(cam.y - 1.62f)),
+                 static_cast<int>(std::floor(cam.z))};
+      gPlaced.clear(), gMarks.clear();
+      gFullCheck = true;
+      rebuildLocked();
+    }
+    if (gMesh && !gMesh->textured && textured::atlasWanted()) rebuildLocked();  // the atlas became ready
+    mesh = gMesh;
+    markers = gMarkMesh, vs = gVerify;
+    if (gStructure && gOriginListener && (!gOriginReported || gOrigin != gReportedOrigin)) {
+      gReportedOrigin = gOrigin, gOriginReported = true;
+      originListener = gOriginListener;
+    }
+  }
+  if (originListener) originListener(gReportedOrigin);
+  Vec3f eye, dir;
+  int32_t hitType = -1;
+  BlockPos hitPos{};
+  const bool aimed = aimRay(static_cast<const char *>(self), eye, dir, hitType, hitPos);
+  if (aimed && hitType == 0) {
+    std::lock_guard lock(gMu);
+    gHaveLook = true, gLookCell = {hitPos.x, hitPos.y, hitPos.z};
+  }
+  std::array<int, 3> ghost{};
+  const bool hovering = hoveredGhost(aimed, eye, dir, hitType, hitPos, ghost);
+  updateLook(static_cast<const char *>(self), aimed, hitType, hitPos, hovering, ghost);
+  static const auto kNoMesh = std::make_shared<const HologramMesh>();
+  if (!mesh && gSelecting.load(std::memory_order_relaxed)) mesh = kNoMesh;  // the selection box goes through the same draw path
+  if (!mesh) return;
+
+  // Materials are owned by the game; a MaterialPtr is "set" when its first word is non-null.
+  void *faceMat = lrp + off::LevelRendererPlayer_selectionOverlayMat;
+  void *lineMat = lrp + off::LevelRendererPlayer_selectionBoxMat;
+  const bool haveFace = at<void *>(faceMat, 0) != nullptr, haveLine = at<void *>(lineMat, 0) != nullptr;
+  logFirstFrame(screenContext, lrp, cam, faceMat, lineMat);
+  if (!haveFace && !haveLine) return;
+
+  // Leave the game's tint and tessellator offset exactly as we found them. The tint offset is unconfirmed
+  // for this game version, so it is only touched when what it points at looks like a colour.
+  float *tintColor = at<float *>(screenContext, off::ScreenContext_colorHolder);
+  if (tintColor && !looksLikeColor(tintColor)) tintColor = nullptr;
+  float savedTint[4]{};
+  if (tintColor) {
+    std::memcpy(savedTint, tintColor, sizeof(savedTint));
+    std::fill(tintColor, tintColor + 4, 1.0f);
+  }
+  float *tessOffset = reinterpret_cast<float *>(static_cast<char *>(tess) + off::Tessellator_postTransformOffset);
+  float savedOffset[3];
+  std::memcpy(savedOffset, tessOffset, sizeof(savedOffset));
+
+  // Textured faces from our atlas. The game's own outline draw goes first: its shader holds this frame's view-projection.
+  bool drewTextured = false, outlineDrawn = false;
+  const char *why = "using";
+  if (!textured::atlasWanted()) why = "skipped: setting off or atlas not ready";
+  else if (!haveLine) why = "skipped: no outline material";
+  else if (!mesh->textured) why = "skipped: mesh has no texture coordinates";
+  else {
+    textured::snapshotViewProjections();
+    drawLines(screenContext, tess, lineMat, mesh->lines, cam);
+    outlineDrawn = true;
+    float viewProj[16];
+    std::array<int, 3> origin;
+    {
+      std::lock_guard lock(gMu);
+      origin = gOrigin;
+    }
+    if (!textured::captureViewProjection(viewProj)) why = "skipped: no WORLDVIEWPROJ matrix found in the game's shader";
+    else if (!(drewTextured = textured::drawAtlas(*mesh, origin, cam, gAlpha.load(std::memory_order_relaxed), viewProj)))
+      why = "skipped: GL draw failed";
+  }
+  static const char *lastWhy = nullptr;
+  if (why != lastWhy) {  // log each change of decision once
+    lastWhy = why;
+    __android_log_print(ANDROID_LOG_INFO, "BE-Matica", "BE-Matica: Atlas GL path: %s", why);
+  }
+  // The game's own block models near the camera (BlockTessellator). Also when our GL path cannot draw: on 1.26
+  // (RenderDragon) this hook has no GL context, so the atlas path never draws there.
+  if (!drewTextured && textured::enabled()) {
+    std::shared_ptr<const Structure> structure;
+    View view;
+    {
+      std::lock_guard lock(gMu);
+      structure = gStructure, view = gView;
+    }
+    if (tintColor) tintColor[3] = gAlpha.load(std::memory_order_relaxed);  // see-through real blocks
+    if (structure)
+      drewTextured = textured::draw(screenContext, tess, static_cast<const char *>(self), lrp, mesh->blocks, *structure, view, cam);
+    if (tintColor) tintColor[3] = 1.0f;
+  }
+  if (!drewTextured && haveFace && gFill.load(std::memory_order_relaxed)) drawQuads(screenContext, tess, faceMat, mesh->quads, cam, gAlpha.load(std::memory_order_relaxed));
+  if (haveLine) {
+    if (!outlineDrawn) drawLines(screenContext, tess, lineMat, mesh->lines, cam);
+    if (gOutlines.load(std::memory_order_relaxed)) drawLines(screenContext, tess, lineMat, mesh->blockLines, cam);
+    if (gSelecting.load(std::memory_order_relaxed)) drawSelection(screenContext, tess, lineMat, cam);
+  }
+  if (markers) {
+    if (haveFace && vs.fillOpacity > 0) drawQuads(screenContext, tess, faceMat, markers->quads, cam, vs.fillOpacity / 100.0f);
+    if (haveLine && vs.outlineOpacity > 0)
+      for (verify::Cell kind : {verify::Cell::WrongType, verify::Cell::WrongState, verify::Cell::Extra}) {
+        const auto c = verify::markerColor(kind);
+        drawLines(screenContext, tess, lineMat, markers->lines[verify::markerSlot(kind)], cam, {c[0], c[1], c[2], vs.outlineOpacity / 100.0f});
+      }
+  }
+  {
+    std::shared_ptr<const Structure> structure;
+    {
+      std::lock_guard lock(gMu);
+      structure = gStructure;
+    }
+    if (structure) refreshPlaced(static_cast<const char *>(self), *structure);
+  }
+  if (haveFace) {
+    if (aimed && (dir.x != 0 || dir.z != 0)) {
+      std::lock_guard lock(gMu);
+      gForward = std::fabs(dir.x) > std::fabs(dir.z) ? std::array<int, 2>{dir.x > 0 ? 1 : -1, 0}
+                                                     : std::array<int, 2>{0, dir.z > 0 ? 1 : -1};
+    }
+    if (hovering) drawHover(screenContext, tess, faceMat, ghost, cam);
+  }
+
+  std::memcpy(tessOffset, savedOffset, sizeof(savedOffset));
+  if (tintColor) std::memcpy(tintColor, savedTint, sizeof(savedTint));
+}
+
+}  // namespace
+
+namespace {
+bool install(pl::log::Logger &log, std::string &error) {
+  gLog = &log;
+  struct Want {
+    const char *name, *sig;
+    void **out;
+  };
+  void *renderLevel = nullptr;
+  void *origSlot = nullptr;
+  const Want wants[] = {
+      {"LevelHitResult", sig::LevelHitResult, &gLevel.function},
+      {"BlockSourceSetBlock", sig::BlockSourceSetBlock, &gSource.function},
+      {"RenderLevel", sig::RenderLevel, &renderLevel},
+      {"TessellatorBegin", sig::TessellatorBegin, reinterpret_cast<void **>(&gBegin)},
+      {"TessellatorColor", sig::TessellatorColor, reinterpret_cast<void **>(&gColor)},
+      {"TessellatorVertex", sig::TessellatorVertex, reinterpret_cast<void **>(&gVertex)},
+      {"RenderMeshImmediately", sig::RenderMeshImmediately, reinterpret_cast<void **>(&gRenderMesh)},
+      {"BlockSourceGetBlock", sig::BlockSourceGetBlock, reinterpret_cast<void **>(&gGetBlock)},
+      {"BlockRegistry", sig::BlockRegistry, reinterpret_cast<void **>(&gRegistry)},
+      {"BlockLookupByName", sig::BlockLookupByName, reinterpret_cast<void **>(&gLookup)},
+  };
+  // One pass over the game for all signatures.
+  std::vector<std::string> sigs;
+  for (const auto &w : wants) sigs.emplace_back(w.sig);
+  sigs.emplace_back(sig::RenderLevelTail);
+  auto found = pl::memory::resolveSignatures(sigs, "libminecraftpe.so");
+  if (!found[sig::RenderLevel] && found[sig::RenderLevelTail]) {
+    found[sig::RenderLevel] = found[sig::RenderLevelTail] - sig::RenderLevelTailOffset;
+    log.info("BE-Matica: RenderLevel was already hooked by another mod, hooking on top of it");
+  }
+  for (const auto &w : wants) {
+    const auto it = found.find(w.sig);
+    const uintptr_t addr = it == found.end() ? 0 : it->second;
+    if (!addr) {
+      error = std::string("game function not found: ") + w.name;
+      return false;
+    }
+    *w.out = reinterpret_cast<void *>(addr);
+    log.info("BE-Matica: {} at {:#x}", w.name, addr);
+  }
+  if (pl::memory::hook(renderLevel, reinterpret_cast<void *>(&renderLevelDetour), &origSlot) != 0 || !origSlot) {
+    error = "could not hook world rendering";
+    return false;
+  }
+  gRenderLevelOrig.store(reinterpret_cast<RenderLevelFn>(origSlot), std::memory_order_release);
+  gRenderLevelTarget = renderLevel;
+  textured::install(log);  // optional: the box hologram works without it
+  return true;
+}
+}  // namespace
+
+void installAsync(pl::log::Logger &log, std::function<void(bool, const std::string &)> done) {
+  std::thread([&log, done = std::move(done)] {
+    std::string error;
+    const bool ok = install(log, error);
+    done(ok, error);
+  }).detach();
+}
+
+void uninstall() {
+  textured::uninstall();
+  if (gRenderLevelTarget) pl::memory::unhook(gRenderLevelTarget, reinterpret_cast<void *>(&renderLevelDetour));
+  gRenderLevelTarget = nullptr;
+}
+
+void show(std::shared_ptr<const Structure> s, bool atPlayer) {
+  std::lock_guard lock(gMu);
+  gPlaced.clear(), gMarks.clear();
+  gFullCheck = true;
+  gStructure = std::move(s);
+  rebuildLocked();
+  if (atPlayer) gPlaceAtPlayer = true;
+}
+
+void moveToPlayer() { gPlaceAtPlayer = true; }
+
+void setOrigin(std::array<int, 3> origin) {
+  std::lock_guard lock(gMu);
+  gPlaceAtPlayer = false;
+  gPlaced.clear(), gMarks.clear();
+  gFullCheck = true;
+  gOrigin = origin;
+  rebuildLocked();
+}
+
+void setOriginListener(std::function<void(std::array<int, 3>)> listener) {
+  std::lock_guard lock(gMu);
+  gOriginListener = std::move(listener);
+  gOriginReported = false;
+}
+
+Snapshot snapshot() {
+  std::lock_guard lock(gMu);
+  if (!gVisible) return {};
+  return {gStructure, gOrigin, gView, gCamera, gHaveCamera};
+}
+
+void nudge(int dx, int dy, int dz) {
+  std::lock_guard lock(gMu);
+  gPlaced.clear(), gMarks.clear();
+  gFullCheck = true;
+  gOrigin[0] += dx, gOrigin[1] += dy, gOrigin[2] += dz;
+  rebuildLocked();
+}
+
+void nudgeView(int forward, int right) {
+  std::lock_guard lock(gMu);
+  const auto [fx, fz] = gForward;
+  // Right of the facing direction: facing south (+Z) the right hand points west (-X).
+  const int dx = forward * fx - right * fz, dz = forward * fz + right * fx;
+  gPlaced.clear(), gMarks.clear();
+  gFullCheck = true;
+  gOrigin[0] += dx, gOrigin[2] += dz;
+  rebuildLocked();
+}
+
+void setView(const View &view) {
+  std::lock_guard lock(gMu);
+  gPlaced.clear(), gMarks.clear();
+  gFullCheck = true;
+  gView = view;
+  rebuildLocked();
+}
+void setVisible(bool visible) { gVisible = visible; }
+void setOpacity(float alpha) { gAlpha = std::clamp(alpha, 0.05f, 1.0f); }
+void setOutlines(bool on) { gOutlines = on; }
+void setFill(bool on) { gFill = on; }
+void setVerify(const VerifySettings &v) {
+  std::lock_guard lock(gMu);
+  const bool remesh = v.on != gVerify.on || v.wrongBlock != gVerify.wrongBlock || v.wrongOrientation != gVerify.wrongOrientation ||
+                      v.extra != gVerify.extra;
+  gVerify = v;
+  if (remesh && gStructure) rebuildLocked();
+}
+void setVerifyListener(std::function<void(const verify::Counts &, size_t)> listener) {
+  std::lock_guard lock(gMu);
+  gVerifyListener = std::move(listener);
+}
+void setProgressListener(std::function<void(size_t, size_t)> listener) {
+  std::lock_guard lock(gMu);
+  gProgress = std::move(listener);
+}
+void setLookListener(std::function<void(const LookInfo &)> listener) {
+  std::lock_guard lock(gMu);
+  gLookListener = std::move(listener);
+  gLookKey = {};
+}
+void checkPlaced(int x, int y, int z) {
+  std::lock_guard lock(gMu);
+  gPending.push_back(packWorld(x, y, z));
+}
+
+std::unordered_set<uint64_t> placedCells() {
+  std::lock_guard lock(gMu);
+  return gPlaced;
+}
+
+void setInventoryListener(std::function<void(const std::map<std::string, size_t> &)> listener) {
+  std::lock_guard lock(gMu);
+  gInventoryListener = std::move(listener);
+}
+
+void setSelection(const std::optional<std::array<int, 3>> &p1, const std::optional<std::array<int, 3>> &p2) {
+  std::lock_guard lock(gMu);
+  gSelect[0] = p1, gSelect[1] = p2;
+  gSelecting = p1.has_value() || p2.has_value();
+}
+
+bool playerCell(std::array<int, 3> &cell) {
+  std::lock_guard lock(gMu);
+  if (!gHaveCamera) return false;
+  // The camera sits 1.62 blocks above the feet; the nudge keeps float error from rounding down a block when standing.
+  cell = {static_cast<int>(std::floor(gCamera.x)), static_cast<int>(std::floor(gCamera.y - 1.62f + 0.01f)),
+          static_cast<int>(std::floor(gCamera.z))};
+  return true;
+}
+
+bool lookedCell(std::array<int, 3> &cell) {
+  std::lock_guard lock(gMu);
+  if (gHaveLook) cell = gLookCell;
+  return gHaveLook;
+}
+
+bool startCapture(const Box &box, std::function<void(size_t, size_t)> progress, std::function<void(CaptureOutcome &&)> done) {
+  std::lock_guard lock(gMu);
+  if (gJob || !gGetBlock) return false;
+  gJob = std::make_shared<CaptureJob>(CaptureJob{Capture(box), std::move(progress), std::move(done)});
+  return true;
+}
+
+bool inWorld() {
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  return now - gLastLevelFrameMs.load(std::memory_order_relaxed) < 500;
+}
+
+}  // namespace bematica::hologram
